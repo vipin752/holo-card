@@ -55,26 +55,43 @@
     $("website").textContent = c.website; $("website").href = c.website;
   }).catch(() => {});
 
-  function send(extra) {
+  function send(extra, msg) {
     const body = JSON.stringify({ clientId, visitorName: $("vname").value, visitorPhone: $("vphone").value, ...extra });
     // fire and forget - user never waits for the area analysis
     fetch("/api/visit", { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: true }).catch(() => {});
-    $("result").textContent = "Thank you! We'll share offers for your area shortly.";
+    $("result").textContent = msg || "Thank you! We'll share offers for your area shortly.";
   }
 
-  $("go").onclick = () => {
+  function getLoc(opts) {
+    return new Promise((resolve, reject) =>
+      navigator.geolocation.getCurrentPosition(
+        p => resolve({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: Math.round(p.coords.accuracy) }),
+        reject, opts));
+  }
+
+  $("go").onclick = async () => {
     $("go").disabled = true; $("result").textContent = "Getting your location…";
     if (!navigator.geolocation) return send({ geoError: "browser has no geolocation" });
-    navigator.geolocation.getCurrentPosition(
-      p => send({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: Math.round(p.coords.accuracy) }),
-      e => {
-        // denied / unavailable / timed out - still save the visit, record why
-        const why = { 1: "permission denied", 2: "position unavailable", 3: "timed out" };
-        send({ geoError: (why[e.code] || "error") + (e.message ? " - " + e.message : "") });
-      },
-      // network location: fast, works indoors; accurate enough for area analysis
-      { enableHighAccuracy: false, timeout: 20000, maximumAge: 300000 }
-    );
+    try {
+      let loc;
+      try {
+        // 1st try: fast network location (works indoors, a few seconds)
+        loc = await getLoc({ enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 });
+      } catch (e1) {
+        if (e1.code === 1) throw e1;            // permission denied -> do not retry
+        // 2nd try: GPS, longer wait
+        loc = await getLoc({ enableHighAccuracy: true, timeout: 25000, maximumAge: 0 });
+      }
+      send(loc);
+    } catch (e) {
+      const why = { 1: "permission denied", 2: "position unavailable", 3: "timed out" };
+      send({ geoError: (why[e.code] || "error") + (e.message ? " - " + e.message : "") },
+           "Thank you!");
+      if (e.code === 2 || e.code === 3) {
+        $("result").textContent = "We couldn't read your location. Please turn on Location/GPS on your phone, then tap the button again.";
+        $("go").disabled = false;
+      }
+    }
   };
 </script>
 </body>

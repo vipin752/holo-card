@@ -1,4 +1,4 @@
-// Holo Card v2.3 - final. Run: npm install && npm start
+// Holo Card v2.4 - final. Run: npm install && npm start
 // Folder layout (Windows example):
 //   C:\Users\Admin\public\holo-card\server.js
 //   C:\Users\Admin\public\holo-card\package.json
@@ -13,7 +13,7 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v2.3";
+const VERSION = "Holo Card v2.4";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
