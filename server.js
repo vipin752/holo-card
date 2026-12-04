@@ -92,7 +92,7 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v3.3 (Phase 2 + Geoapify incl. IP)";
+const VERSION = "Holo Card v3.4 (Phase 2 + Basis column)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -838,29 +838,30 @@ app.get("/admin", (req, res) => {
     } else {
       loc = v.geoError ? `Not shared<br><small>${esc(v.geoError)}</small>` : "Not shared";
     }
+    // Data basis column: how this row's location was obtained
+    let basis;
+    if (v.location) basis = "GPS (exact)";
+    else if (v.locationHistoryUsed) basis = `<b>Historical</b><br><small>${v.locationHistoryUsed.ageHours}h old</small>`;
+    else if (v.locationApprox) basis = "IP approx";
+    else basis = "—";
+
     const a = v.analysis;
     let score = "-", lm = "-", hosp = "-", bus = "-";
     if (a && a.status === "processing") score = "Processing... refresh";
     else if (a && a.error) score = "Error: " + esc(a.error);
     else if (a) {
-      score = `<b>${a.score}/100</b><br>${esc(a.verdict)}${
-        a.historical
-          ? "<br><small>Based on previously consented location (historical)</small>"
-          : a.approximate
-            ? "<br><small>Approximate IP location</small>"
-            : ""
-      }${a.source ? `<br><small>src: ${esc(a.source)} (${a.placeCount || 0} places)</small>` : ""}`;
+      score = `<b>${a.score}/100</b><br>${esc(a.verdict)}${a.source ? `<br><small>src: ${esc(a.source)} (${a.placeCount || 0} places)</small>` : ""}`;
       lm = fmt(a.landmark); hosp = fmt(a.nearestHospital); bus = fmt(a.nearestBusStop);
     }
     return `<tr><td>${esc(v.time.replace("T", " ").slice(0, 19))}</td><td>${esc(v.clientId)}</td>
-      <td>${esc(v.visitorName || "-")}<br>${esc(v.visitorPhone || "")}</td><td>${loc}</td>
+      <td>${esc(v.visitorName || "-")}<br>${esc(v.visitorPhone || "")}</td><td>${loc}</td><td>${basis}</td>
       <td>${lm}</td><td>${hosp}</td><td>${bus}</td><td>${score}</td></tr>`;
   }).join("");
   res.send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="15"><title>Visits</title>
   <style>body{font-family:sans-serif;padding:12px}table{border-collapse:collapse;width:100%;font-size:13px}
   td,th{border:1px solid #ccc;padding:6px;vertical-align:top}th{background:#eef}</style>
   <h2>Card visits (${visits.length})</h2>
-  <table><tr><th>Time (UTC)</th><th>Client</th><th>Visitor</th><th>Location</th><th>Landmark</th>
+  <table><tr><th>Time (UTC)</th><th>Client</th><th>Visitor</th><th>Location</th><th>Basis</th><th>Landmark</th>
   <th>Nearest hospital</th><th>Nearest bus stop</th><th>Score</th></tr>${rows}</table>`);
 });
 
