@@ -92,7 +92,7 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v3.0 (Phase 2: location intelligence)";
+const VERSION = "Holo Card v3.0.1 (Phase 2: location intelligence)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -357,18 +357,22 @@ function distM(lat1, lon1, lat2, lon2) {
 // ===== 5. Area analysis: nearest first =====
 // Several public Overpass mirrors. We rotate through them and retry on 429
 // (rate limit), which the free servers return when hit too often.
+// Public Overpass mirrors. We rotate through them and retry, since the free
+// servers frequently rate-limit or refuse requests from cloud hosts.
 const OVERPASS = [
   "https://overpass-api.de/api/interpreter",
   "https://overpass.kumi.systems/api/interpreter",
   "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
-  "https://overpass.openstreetmap.ru/cgi/interpreter",
+  "https://overpass.private.coffee/api/interpreter",
+  "https://overpass.osm.ch/api/interpreter",
 ];
-const UA = "HoloCard/2.11 (business-card area finder)";
+const UA = "HoloCard/3.0 (business-card area finder)";
+const OVERPASS_TIMEOUT = Number(process.env.OVERPASS_TIMEOUT_MS || 8000);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function fetchPlaces(lat, lon, radius) {
   const a = `(around:${radius},${lat},${lon})`;
-  const q = `[out:json][timeout:25];(
+  const q = `[out:json][timeout:15];(
     nwr["amenity"~"^(hospital|clinic)$"]${a};
     nwr["highway"="bus_stop"]${a};
     nwr["public_transport"="platform"]${a};
@@ -379,19 +383,20 @@ async function fetchPlaces(lat, lon, radius) {
   );out tags center;`;
 
   let lastErr;
-  // Two passes over the mirrors, backing off between attempts, so a 429 or a
-  // momentary failure doesn't give up immediately. Runs in the background.
+  // Two passes over the mirrors with a short per-attempt timeout, so any single
+  // slow/blocked/429 mirror is abandoned quickly and we move on. A network
+  // "fetch failed" is treated the same as any other failure: try the next one.
   for (let pass = 0; pass < 2; pass++) {
     for (const url of OVERPASS) {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 25000);
+      const timer = setTimeout(() => ctrl.abort(), OVERPASS_TIMEOUT);
       try {
         const r = await fetch(url, {
           method: "POST", signal: ctrl.signal,
           headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA },
           body: "data=" + encodeURIComponent(q),
         });
-        if (r.status === 429 || r.status === 504) { lastErr = new Error("HTTP " + r.status); await sleep(1500); continue; }
+        if (r.status === 429 || r.status === 503 || r.status === 504) { lastErr = new Error("HTTP " + r.status); await sleep(800); continue; }
         if (!r.ok) { lastErr = new Error("HTTP " + r.status); continue; }
         return (await r.json()).elements || [];
       } catch (e) { lastErr = e; }
