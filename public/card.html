@@ -95,8 +95,9 @@
         loc = await getLoc({ enableHighAccuracy: true, timeout: 25000, maximumAge: 0 }); // 2nd try: GPS
       }
       captured = loc;
-      send(loc, "Thank you! We'll share offers for your area shortly.");
-      $("go").textContent = "Location shared ✓"; $("go").disabled = true;
+      send(loc, "Got your location ✓  Add your name & phone (optional), then tap Save.");
+      // keep the button active so name/phone can still be submitted
+      $("go").textContent = "Save my details"; $("go").disabled = false;
     } catch (e) {
       $("go").disabled = false; $("go").textContent = "Share my location";
       if (!manual) {
