@@ -92,7 +92,7 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v3.4 (Phase 2 + Basis column)";
+const VERSION = "Holo Card v3.5 (Phase 2 + 7-day history cap)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -294,6 +294,9 @@ async function ipLocate(ip) {
 
 // ===== Phase 2: consent + consented location history =====
 const CONSENT_VERSION = "location-history-v1";
+// Only reuse a consented location up to this age (default 7 days). Older history
+// is treated as stale and the IP fallback is used instead.
+const HISTORY_MAX_AGE_MS = Number(process.env.HISTORY_MAX_AGE_DAYS || 7) * 24 * 60 * 60 * 1000;
 
 async function getLocationConsent(visitorHash) {
   if (pg) {
@@ -315,6 +318,8 @@ async function getLocationConsent(visitorHash) {
 async function getLastConsentedLocation(visitorHash) {
   if (!(await getLocationConsent(visitorHash))) return null;
 
+  const cutoff = new Date(Date.now() - HISTORY_MAX_AGE_MS); // ignore history older than this
+
   if (pg) {
     const r = await pg.query(
       `SELECT h.lat, h.lon, h.accuracy, h.observed_at
@@ -325,9 +330,10 @@ async function getLastConsentedLocation(visitorHash) {
          AND c.consented_at IS NOT NULL
          AND c.revoked_at IS NULL
          AND h.observed_at >= c.consented_at
+         AND h.observed_at >= $2
        ORDER BY h.observed_at DESC
        LIMIT 1`,
-      [visitorHash]
+      [visitorHash, cutoff.toISOString()]
     );
     if (!r.rows.length) return null;
     const x = r.rows[0];
@@ -339,7 +345,8 @@ async function getLastConsentedLocation(visitorHash) {
     .filter(x =>
       x.visitorHash === visitorHash &&
       consent && consent.consentedAt &&
-      new Date(x.observedAt) >= new Date(consent.consentedAt))
+      new Date(x.observedAt) >= new Date(consent.consentedAt) &&
+      new Date(x.observedAt) >= cutoff)
     .sort((a, b) => new Date(b.observedAt) - new Date(a.observedAt))[0] || null;
 }
 
