@@ -1,4 +1,4 @@
-// Holo Card v2.2 - final. Run: npm install && npm start
+// Holo Card v2.3 - final. Run: npm install && npm start
 // Folder layout (Windows example):
 //   C:\Users\Admin\public\holo-card\server.js
 //   C:\Users\Admin\public\holo-card\package.json
@@ -13,7 +13,7 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v2.2";
+const VERSION = "Holo Card v2.3";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -221,7 +221,7 @@ app.get("/api/client/:clientId", (req, res) => {
 
 // Respond instantly; analysis runs in background
 app.post("/api/visit", (req, res) => {
-  const { lat, lon, accuracy, visitorName, visitorPhone } = req.body || {};
+  const { lat, lon, accuracy, visitorName, visitorPhone, geoError } = req.body || {};
   const clientId = normId((req.body || {}).clientId);
   if (!clients[clientId]) return res.status(400).json({ error: "bad client" });
   const hasLoc = typeof lat === "number" && typeof lon === "number";
@@ -230,6 +230,7 @@ app.post("/api/visit", (req, res) => {
     time: new Date().toISOString(), clientId,
     visitorName: visitorName || null, visitorPhone: visitorPhone || null,
     location: hasLoc ? { lat, lon, accuracy: accuracy || null } : null,
+    geoError: !hasLoc ? (geoError || null) : null,
     analysis: hasLoc ? { status: "processing" } : null,
   };
   visits.push(visit);
@@ -255,7 +256,7 @@ app.get("/admin", (req, res) => {
   const rows = visits.slice().reverse().map(v => {
     const loc = v.location
       ? `<a href="https://www.google.com/maps?q=${v.location.lat},${v.location.lon}" target="_blank">Map</a>`
-      : "Not shared";
+      : (v.geoError ? `Not shared<br><small>${esc(v.geoError)}</small>` : "Not shared");
     const a = v.analysis;
     let score = "-", lm = "-", hosp = "-", bus = "-";
     if (a && a.status === "processing") score = "Processing... refresh";

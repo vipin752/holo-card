@@ -64,11 +64,16 @@
 
   $("go").onclick = () => {
     $("go").disabled = true; $("result").textContent = "Getting your location…";
-    if (!navigator.geolocation) return send({});
+    if (!navigator.geolocation) return send({ geoError: "browser has no geolocation" });
     navigator.geolocation.getCurrentPosition(
       p => send({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: Math.round(p.coords.accuracy) }),
-      () => send({}),
-      { enableHighAccuracy: true, timeout: 8000, maximumAge: 120000 }
+      e => {
+        // denied / unavailable / timed out - still save the visit, record why
+        const why = { 1: "permission denied", 2: "position unavailable", 3: "timed out" };
+        send({ geoError: (why[e.code] || "error") + (e.message ? " - " + e.message : "") });
+      },
+      // network location: fast, works indoors; accurate enough for area analysis
+      { enableHighAccuracy: false, timeout: 20000, maximumAge: 300000 }
     );
   };
 </script>
