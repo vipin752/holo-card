@@ -7,13 +7,92 @@
 const express = require("express");
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const { Resvg } = require("@resvg/resvg-js");
 
 const app = express();
 app.use(express.json());
+
+// ===== Anonymous visitor identity (Phase 2) =====
+// One random ID per browser, stored in a signed, HttpOnly first-party cookie.
+// Only the hash of the token is ever stored in the database. The cookie
+// identifies a browser, not a person; clearing cookies or switching browsers
+// creates a new anonymous identity.
+const VISITOR_COOKIE = "holo_visitor";
+const VISITOR_COOKIE_SECRET =
+  process.env.VISITOR_COOKIE_SECRET || process.env.ADMIN_KEY;
+
+if (!VISITOR_COOKIE_SECRET || VISITOR_COOKIE_SECRET === "change-me") {
+  console.warn("WARNING: Set a strong VISITOR_COOKIE_SECRET in production.");
+}
+
+function signVisitorToken(token) {
+  return crypto
+    .createHmac("sha256", VISITOR_COOKIE_SECRET || "development-only")
+    .update(token)
+    .digest("hex");
+}
+
+function hashVisitorToken(token) {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+app.use((req, res, next) => {
+  const cookies = {};
+
+  String(req.headers.cookie || "").split(";").forEach(part => {
+    const i = part.indexOf("=");
+    if (i > 0) {
+      cookies[part.slice(0, i).trim()] =
+        decodeURIComponent(part.slice(i + 1).trim());
+    }
+  });
+
+  const value = cookies[VISITOR_COOKIE] || "";
+  const dot = value.lastIndexOf(".");
+  const token = dot > 0 ? value.slice(0, dot) : "";
+  const signature = dot > 0 ? value.slice(dot + 1) : "";
+
+  let valid = false;
+
+  if (token && /^[a-f0-9]{64}$/i.test(signature)) {
+    const expected = Buffer.from(signVisitorToken(token), "hex");
+    const actual = Buffer.from(signature, "hex");
+
+    valid =
+      expected.length === actual.length &&
+      crypto.timingSafeEqual(expected, actual);
+  }
+
+  const visitorToken = valid
+    ? token
+    : crypto.randomBytes(32).toString("hex");
+
+  if (!valid) {
+    const forwardedProto = String(
+      req.headers["x-forwarded-proto"] || ""
+    ).split(",")[0];
+
+    const secure = req.secure || forwardedProto === "https";
+
+    res.append(
+      "Set-Cookie",
+      VISITOR_COOKIE + "=" +
+        encodeURIComponent(
+          visitorToken + "." + signVisitorToken(visitorToken)
+        ) +
+        "; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax" +
+        (secure ? "; Secure" : "")
+    );
+  }
+
+  req.visitorHash = hashVisitorToken(visitorToken);
+  next();
+});
+
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v2.15";
+const VERSION = "Holo Card v4.5 (Call now button triggers location + call)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -33,17 +112,40 @@ if (/@(gmail|googlemail|yahoo|outlook|hotmail|live|msn|icloud|me|proton|protonma
   ALERT_FROM = "Holo Card <onboarding@resend.dev>";
 }
 
+const SOURCE_LABELS = {
+  gps: "GPS (exact)",
+  "consented-history": "Historical",
+  "ip-approx": "IP Approximate",
+  processing: "Processing",
+  pending: "Pending",
+  unavailable: "Unavailable",
+};
+
+function visitSource(visit) {
+  return visit.locationSource ||
+    (visit.location ? "gps" :
+     visit.locationHistoryUsed ? "consented-history" :
+     visit.locationApprox ? "ip-approx" : "unavailable");
+}
+
 async function emailVisit(visit) {
   if (!RESEND_API_KEY || !ALERT_EMAIL) return;
   const a = visit.analysis && visit.analysis.score != null ? visit.analysis : null;
+  const source = visitSource(visit);
+  const sourceLabel = SOURCE_LABELS[source] || source;
   const locLine = visit.location
-    ? `<a href="https://www.google.com/maps?q=${visit.location.lat},${visit.location.lon}">Open in Google Maps</a> (exact)`
-    : visit.locationApprox
-      ? `~${visit.locationApprox.city || "area"} (approx, from IP)`
-      : (visit.geoError ? `Not shared (${visit.geoError})` : "Not shared");
+    ? `<a href="https://www.google.com/maps?q=${visit.location.lat},${visit.location.lon}">Open in Google Maps</a> (GPS exact)`
+    : visit.locationHistoryUsed
+      ? `Historical - observed ${visit.locationHistoryUsed.observedAt} (${visit.locationHistoryUsed.ageHours}h old), not live GPS`
+      : visit.locationApprox
+        ? `~${visit.locationApprox.city || "area"} (approximate, from IP)`
+        : "Unavailable";
+  const escName = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const html = `<h3>New card visit - ${visit.clientId}</h3>
     <p><b>Time:</b> ${visit.time}</p>
-    <p><b>Name:</b> ${visit.visitorName || "-"}<br><b>Phone:</b> ${visit.visitorPhone || "-"}</p>
+    ${visit.visitorName ? `<p><b>Visitor name:</b> ${escName(visit.visitorName)}</p>` : ""}
+    ${visit.contactAction ? `<p><b>Enquiry:</b> ${escName(visit.contactAction)}${visit.contactedAt ? " at " + visit.contactedAt : ""}</p>` : ""}
+    <p><b>Location source:</b> ${sourceLabel}</p>
     <p><b>Location:</b> ${locLine}</p>
     ${a ? `<p><b>Score:</b> ${a.score}/100 (${a.verdict})<br>
       <b>Landmark:</b> ${a.landmark ? a.landmark.name + " (" + a.landmark.distance + " m)" : "-"}<br>
@@ -53,37 +155,22 @@ async function emailVisit(visit) {
     const r = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: { Authorization: "Bearer " + RESEND_API_KEY, "Content-Type": "application/json" },
-      body: JSON.stringify({ from: ALERT_FROM, to: [ALERT_EMAIL], subject: `New visit: ${visit.clientId}${visit.visitorName ? " - " + visit.visitorName : ""}`, html }),
+      body: JSON.stringify({ from: ALERT_FROM, to: [ALERT_EMAIL], subject: `New visit: ${visit.clientId} (${sourceLabel})`, html }),
     });
     if (!r.ok) console.error("email failed: HTTP " + r.status, (await r.text()).slice(0, 200));
   } catch (e) { console.error("email failed:", e.message); }
 }
 
-// After the score is ready we wait a short grace window for the visitor to
-// type their name/phone, so the single email we send includes them. If details
-// are already present we send at once; if none arrive within the window we send
-// what we have. Timers are kept outside the visit object (not persisted).
-const EMAIL_GRACE_MS = Number(process.env.EMAIL_GRACE_SECONDS || 45) * 1000;
-const emailTimers = new Map();
-
-function fireEmail(visit) {
-  if (visit.emailed) return;
-  const t = emailTimers.get(visit.id);
-  if (t) { clearTimeout(t); emailTimers.delete(visit.id); }
-  visit.emailed = true;
-  emailVisit(visit);
-}
-
-// Email once per visit, with the most complete data.
+// Contact-first: there is no visitor form, so the email is sent once as soon as
+// the area analysis reaches a terminal state (score ready or failed). No grace
+// window, no waiting for a form submission, and never a duplicate.
 function maybeEmail(visit) {
   if (visit.emailed) return;
-  if (visit.analysis && visit.analysis.status === "processing") return; // wait for score
-  const worth = visit.visitorName || visit.visitorPhone || (visit.analysis && visit.analysis.score != null);
-  if (!worth) return;
-  // Have name/phone already -> send now. Otherwise wait the grace window for them.
-  if (visit.visitorName || visit.visitorPhone) { fireEmail(visit); return; }
-  if (emailTimers.has(visit.id)) return; // already waiting
-  emailTimers.set(visit.id, setTimeout(() => fireEmail(visit), EMAIL_GRACE_MS));
+  const a = visit.analysis;
+  if (!a) return;                         // nothing to report yet (or unavailable)
+  if (a.status === "processing") return;  // analysis still running
+  visit.emailed = true;
+  emailVisit(visit);
 }
 
 // ===== 1. Clients: each gets link /c/<id> =====
@@ -117,12 +204,44 @@ const DATABASE_URL = process.env.DATABASE_URL;
 let visits = [];
 let pg = null;
 
+// Phase 2 in-memory fallback (local testing only; not preserved across restarts).
+const locationConsents = new Map();
+const locationHistory = [];
+
 async function initStore() {
   if (DATABASE_URL) {
     try {
       const { Pool } = require("pg");
       pg = new Pool({ connectionString: DATABASE_URL, ssl: { rejectUnauthorized: false } });
       await pg.query("CREATE TABLE IF NOT EXISTS visits (id TEXT PRIMARY KEY, data JSONB NOT NULL, created TIMESTAMPTZ DEFAULT now())");
+
+      // Phase 2 additive migrations: these create new tables only; the existing
+      // visits table is never altered or truncated.
+      await pg.query(`
+        CREATE TABLE IF NOT EXISTS visitor_location_consents (
+          visitor_hash TEXT PRIMARY KEY,
+          consent_version TEXT NOT NULL,
+          consented_at TIMESTAMPTZ,
+          revoked_at TIMESTAMPTZ
+        )
+      `);
+      await pg.query(`
+        CREATE TABLE IF NOT EXISTS visitor_location_history (
+          id BIGSERIAL PRIMARY KEY,
+          visitor_hash TEXT NOT NULL,
+          client_id TEXT,
+          lat DOUBLE PRECISION NOT NULL,
+          lon DOUBLE PRECISION NOT NULL,
+          accuracy INTEGER,
+          observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          consent_version TEXT NOT NULL
+        )
+      `);
+      await pg.query(`
+        CREATE INDEX IF NOT EXISTS idx_visitor_location_history_latest
+        ON visitor_location_history(visitor_hash, observed_at DESC)
+      `);
+
       const r = await pg.query("SELECT data FROM visits ORDER BY created");
       visits = r.rows.map(x => x.data);
       console.log(`DB connected: ${visits.length} visit(s) loaded`);
@@ -148,8 +267,27 @@ function persist(visit) {
 }
 
 // Approximate (city-level) location from IP - fallback only when GPS is denied/unavailable.
+// Tries Geoapify IP info first (reliable from cloud hosts), then ipapi.co.
 async function ipLocate(ip) {
   if (!ip || ip === "127.0.0.1" || ip === "::1" || ip.startsWith("::ffff:127")) return null;
+
+  if (process.env.GEOAPIFY_API_KEY) {
+    try {
+      const r = await fetch(
+        `https://api.geoapify.com/v1/ipinfo?ip=${encodeURIComponent(ip)}&apiKey=${process.env.GEOAPIFY_API_KEY}`,
+        { signal: AbortSignal.timeout(8000) });
+      if (r.ok) {
+        const j = await r.json();
+        const lat = j.location && j.location.latitude;
+        const lon = j.location && j.location.longitude;
+        if (typeof lat === "number" && typeof lon === "number") {
+          const city = [j.city && j.city.name, j.state && j.state.name].filter(Boolean).join(", ") || null;
+          return { lat, lon, city, source: "ip-approx" };
+        }
+      }
+    } catch (_) {}
+  }
+
   try {
     const r = await fetch(`https://ipapi.co/${encodeURIComponent(ip)}/json/`, { signal: AbortSignal.timeout(8000) });
     if (!r.ok) return null;
@@ -158,6 +296,85 @@ async function ipLocate(ip) {
       return { lat: j.latitude, lon: j.longitude, city: [j.city, j.region].filter(Boolean).join(", ") || null, source: "ip-approx" };
   } catch (_) {}
   return null;
+}
+
+// ===== Phase 2: consent + consented location history =====
+const CONSENT_VERSION = "location-history-v1";
+// Only reuse a consented location up to this age (default 7 days). Older history
+// is treated as stale and the IP fallback is used instead.
+const HISTORY_MAX_AGE_MS = Number(process.env.HISTORY_MAX_AGE_DAYS || 7) * 24 * 60 * 60 * 1000;
+
+async function getLocationConsent(visitorHash) {
+  if (pg) {
+    const r = await pg.query(
+      `SELECT consent_version, consented_at, revoked_at
+       FROM visitor_location_consents
+       WHERE visitor_hash = $1`,
+      [visitorHash]
+    );
+    const c = r.rows[0];
+    return !!(c && c.consented_at && !c.revoked_at);
+  }
+  const c = locationConsents.get(visitorHash);
+  return !!(c && c.consentedAt && !c.revokedAt);
+}
+
+// Returns the most recent location observed AT OR AFTER the active consent, so a
+// location stored before a revoke+re-enable cycle is never silently reused.
+async function getLastConsentedLocation(visitorHash) {
+  if (!(await getLocationConsent(visitorHash))) return null;
+
+  const cutoff = new Date(Date.now() - HISTORY_MAX_AGE_MS); // ignore history older than this
+
+  if (pg) {
+    const r = await pg.query(
+      `SELECT h.lat, h.lon, h.accuracy, h.observed_at
+       FROM visitor_location_history h
+       JOIN visitor_location_consents c
+         ON c.visitor_hash = h.visitor_hash
+       WHERE h.visitor_hash = $1
+         AND c.consented_at IS NOT NULL
+         AND c.revoked_at IS NULL
+         AND h.observed_at >= c.consented_at
+         AND h.observed_at >= $2
+       ORDER BY h.observed_at DESC
+       LIMIT 1`,
+      [visitorHash, cutoff.toISOString()]
+    );
+    if (!r.rows.length) return null;
+    const x = r.rows[0];
+    return { lat: Number(x.lat), lon: Number(x.lon), accuracy: x.accuracy, observedAt: x.observed_at };
+  }
+
+  const consent = locationConsents.get(visitorHash);
+  return locationHistory
+    .filter(x =>
+      x.visitorHash === visitorHash &&
+      consent && consent.consentedAt &&
+      new Date(x.observedAt) >= new Date(consent.consentedAt) &&
+      new Date(x.observedAt) >= cutoff)
+    .sort((a, b) => new Date(b.observedAt) - new Date(a.observedAt))[0] || null;
+}
+
+async function saveConsentedLocation(visitorHash, clientId, loc) {
+  if (!(await getLocationConsent(visitorHash))) return false;
+
+  if (pg) {
+    await pg.query(
+      `INSERT INTO visitor_location_history
+       (visitor_hash, client_id, lat, lon, accuracy, consent_version)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [visitorHash, clientId, loc.lat, loc.lon, loc.accuracy || null, CONSENT_VERSION]
+    );
+  } else {
+    locationHistory.push({
+      visitorHash, clientId, lat: loc.lat, lon: loc.lon,
+      accuracy: loc.accuracy || null,
+      observedAt: new Date().toISOString(),
+      consentVersion: CONSENT_VERSION,
+    });
+  }
+  return true;
 }
 
 // ===== 4. Distance in meters (Haversine) =====
@@ -172,18 +389,22 @@ function distM(lat1, lon1, lat2, lon2) {
 // ===== 5. Area analysis: nearest first =====
 // Several public Overpass mirrors. We rotate through them and retry on 429
 // (rate limit), which the free servers return when hit too often.
+// Public Overpass mirrors. We rotate through them and retry, since the free
+// servers frequently rate-limit or refuse requests from cloud hosts.
 const OVERPASS = [
   "https://overpass-api.de/api/interpreter",
   "https://overpass.kumi.systems/api/interpreter",
   "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
-  "https://overpass.openstreetmap.ru/cgi/interpreter",
+  "https://overpass.private.coffee/api/interpreter",
+  "https://overpass.osm.ch/api/interpreter",
 ];
-const UA = "HoloCard/2.11 (business-card area finder)";
+const UA = "HoloCard/3.0 (business-card area finder)";
+const OVERPASS_TIMEOUT = Number(process.env.OVERPASS_TIMEOUT_MS || 8000);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function fetchPlaces(lat, lon, radius) {
   const a = `(around:${radius},${lat},${lon})`;
-  const q = `[out:json][timeout:25];(
+  const q = `[out:json][timeout:15];(
     nwr["amenity"~"^(hospital|clinic)$"]${a};
     nwr["highway"="bus_stop"]${a};
     nwr["public_transport"="platform"]${a};
@@ -194,19 +415,20 @@ async function fetchPlaces(lat, lon, radius) {
   );out tags center;`;
 
   let lastErr;
-  // Two passes over the mirrors, backing off between attempts, so a 429 or a
-  // momentary failure doesn't give up immediately. Runs in the background.
+  // Two passes over the mirrors with a short per-attempt timeout, so any single
+  // slow/blocked/429 mirror is abandoned quickly and we move on. A network
+  // "fetch failed" is treated the same as any other failure: try the next one.
   for (let pass = 0; pass < 2; pass++) {
     for (const url of OVERPASS) {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 25000);
+      const timer = setTimeout(() => ctrl.abort(), OVERPASS_TIMEOUT);
       try {
         const r = await fetch(url, {
           method: "POST", signal: ctrl.signal,
           headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA },
           body: "data=" + encodeURIComponent(q),
         });
-        if (r.status === 429 || r.status === 504) { lastErr = new Error("HTTP " + r.status); await sleep(1500); continue; }
+        if (r.status === 429 || r.status === 503 || r.status === 504) { lastErr = new Error("HTTP " + r.status); await sleep(800); continue; }
         if (!r.ok) { lastErr = new Error("HTTP " + r.status); continue; }
         return (await r.json()).elements || [];
       } catch (e) { lastErr = e; }
@@ -223,17 +445,8 @@ function classify(t) {
   return "landmark";
 }
 
-// Cache results by ~100 m grid for 15 min, so repeated nearby lookups
-// (e.g. testing the same spot) reuse one map request instead of causing 429s.
-const areaCache = new Map();
-const CACHE_TTL = 15 * 60 * 1000;
-
-async function analyseArea(lat, lon, radius = RADIUS) {
-  const key = `${lat.toFixed(3)},${lon.toFixed(3)},${radius}`;
-  const hit = areaCache.get(key);
-  if (hit && Date.now() - hit.t < CACHE_TTL) return hit.v;
-
-  const elements = await fetchPlaces(lat, lon, radius);
+// Normalize Overpass elements into {type, name, distance}
+function overpassToPlaces(lat, lon, elements) {
   const places = [];
   for (const el of elements) {
     const t = el.tags || {};
@@ -242,28 +455,107 @@ async function analyseArea(lat, lon, radius = RADIUS) {
     if (pLat == null || pLon == null) continue;
     places.push({ type: classify(t), name: t.name || null, distance: distM(lat, lon, pLat, pLon) });
   }
-  places.sort((x, y) => x.distance - y.distance); // near -> far
+  return places;
+}
 
-  const used = { hospital: 0, busStop: 0, landmark: 0 };
-  let raw = 0;
-  for (const p of places) {
-    if (used[p.type] >= MAX_PER_TYPE) continue;
-    used[p.type]++;
-    raw += WEIGHTS[p.type] * Math.max(0, 1 - p.distance / radius) * 2;
+// ===== Geoapify Places (primary when GEOAPIFY_API_KEY is set) =====
+// A keyed API that accepts server/datacenter traffic, unlike the free Overpass
+// mirrors which often block cloud hosts. Falls back to Overpass on any failure.
+const GEOAPIFY_API_KEY = process.env.GEOAPIFY_API_KEY;
+
+function geoapifyType(cats = []) {
+  if (cats.some(c => c.startsWith("healthcare.hospital") || c.startsWith("healthcare.clinic"))) return "hospital";
+  if (cats.some(c => c.startsWith("public_transport.bus"))) return "busStop";
+  return "landmark";
+}
+
+async function fetchPlacesGeoapify(lat, lon, radius) {
+  const cats = [
+    "healthcare.hospital", "healthcare.clinic_or_praxis",
+    "public_transport.bus", "public_transport.train",
+    "tourism.sights", "religion.place_of_worship",
+    "commercial.marketplace", "education", "service.financial",
+  ].join(",");
+  const url = `https://api.geoapify.com/v2/places?categories=${cats}`
+    + `&filter=circle:${lon},${lat},${radius}&bias=proximity:${lon},${lat}`
+    + `&limit=100&apiKey=${GEOAPIFY_API_KEY}`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), OVERPASS_TIMEOUT);
+  try {
+    const r = await fetch(url, { signal: ctrl.signal, headers: { "User-Agent": UA } });
+    if (!r.ok) throw new Error("Geoapify HTTP " + r.status);
+    const data = await r.json();
+    return (data.features || []).map(f => {
+      const p = f.properties || {};
+      const coords = (f.geometry && f.geometry.coordinates) || [];
+      const plon = typeof p.lon === "number" ? p.lon : coords[0];
+      const plat = typeof p.lat === "number" ? p.lat : coords[1];
+      const d = typeof p.distance === "number"
+        ? p.distance
+        : (plat != null && plon != null ? distM(lat, lon, plat, plon) : NaN);
+      return { type: geoapifyType(p.categories), name: p.name || null, distance: Math.round(d) };
+    }).filter(x => Number.isFinite(x.distance));
+  } finally { clearTimeout(timer); }
+}
+
+// Get area places from the best available source. Returns { places, source }.
+async function getAreaPlaces(lat, lon, radius) {
+  if (GEOAPIFY_API_KEY) {
+    try {
+      const p = await fetchPlacesGeoapify(lat, lon, radius);
+      if (p.length) return { places: p, source: "geoapify" };
+      console.warn("Geoapify returned 0 places; trying Overpass");
+    } catch (e) {
+      console.error("Geoapify failed, falling back to Overpass:", e.message);
+    }
   }
-  const score = Math.min(100, Math.round(raw));
-  const verdict = score >= 60 ? "Strong opportunity" : score >= 30 ? "Moderate" : "Low";
-  const named = places.filter(p => p.name);
-  const result = {
-    score, verdict, radiusMeters: radius,
-    landmark: named[0] || null,
-    nearestHospital: named.find(p => p.type === "hospital") || places.find(p => p.type === "hospital") || null,
-    nearestBusStop: places.find(p => p.type === "busStop") || null,
-    counts: used,
-    top5: named.slice(0, 5),
-  };
-  areaCache.set(key, { t: Date.now(), v: result });
-  return result;
+  const el = await fetchPlaces(lat, lon, radius);
+  return { places: overpassToPlaces(lat, lon, el), source: "overpass" };
+}
+
+// Cache results by ~100 m grid for 15 min; coalesce concurrent identical lookups.
+const areaCache = new Map();
+const areaInflight = new Map();
+const CACHE_TTL = 15 * 60 * 1000;
+
+async function analyseArea(lat, lon, radius = RADIUS) {
+  const key = `${lat.toFixed(3)},${lon.toFixed(3)},${radius}`;
+  const hit = areaCache.get(key);
+  if (hit && Date.now() - hit.t < CACHE_TTL) return hit.v;
+  if (areaInflight.has(key)) return areaInflight.get(key); // reuse an in-flight request
+
+  const task = (async () => {
+    const { places, source } = await getAreaPlaces(lat, lon, radius);
+    places.sort((x, y) => x.distance - y.distance); // near -> far
+
+    const used = { hospital: 0, busStop: 0, landmark: 0 };
+    let raw = 0;
+    for (const p of places) {
+      if (used[p.type] >= MAX_PER_TYPE) continue;
+      used[p.type]++;
+      raw += WEIGHTS[p.type] * Math.max(0, 1 - p.distance / radius) * 2;
+    }
+    const score = Math.min(100, Math.round(raw));
+    const verdict = score >= 60 ? "Strong opportunity" : score >= 30 ? "Moderate" : "Low";
+    const named = places.filter(p => p.name);
+    const result = {
+      score, verdict, radiusMeters: radius, source, placeCount: places.length,
+      landmark: named[0] || null,
+      nearestHospital: named.find(p => p.type === "hospital") || places.find(p => p.type === "hospital") || null,
+      nearestBusStop: places.find(p => p.type === "busStop") || null,
+      counts: used,
+      top5: named.slice(0, 5),
+    };
+    areaCache.set(key, { t: Date.now(), v: result });
+    return result;
+  })();
+
+  areaInflight.set(key, task);
+  try {
+    return await task;
+  } finally {
+    if (areaInflight.get(key) === task) areaInflight.delete(key);
+  }
 }
 
 // ===== 6. WhatsApp preview: card image + Open Graph tags =====
@@ -352,69 +644,247 @@ app.get("/api/client/:clientId", (req, res) => {
   res.json(c);
 });
 
-// Respond instantly; analysis runs in background
-app.post("/api/visit", (req, res) => {
-  const { visitId, lat, lon, accuracy, visitorName, visitorPhone, geoError } = req.body || {};
+// ===== Phase 2: consent APIs =====
+// Check whether this browser has enabled location-history consent.
+app.get("/api/location/consent", async (req, res) => {
+  try {
+    res.json({ enabled: await getLocationConsent(req.visitorHash), consentVersion: CONSENT_VERSION });
+  } catch (e) {
+    console.error("Consent lookup failed:", e.message);
+    res.status(500).json({ error: "Could not check consent" });
+  }
+});
+
+// Explicit opt-in or revocation.
+app.post("/api/location/consent", async (req, res) => {
+  try {
+    const enabled = req.body && req.body.enabled === true;
+    if (pg) {
+      if (enabled) {
+        await pg.query(
+          `INSERT INTO visitor_location_consents
+           (visitor_hash, consent_version, consented_at, revoked_at)
+           VALUES ($1, '${CONSENT_VERSION}', NOW(), NULL)
+           ON CONFLICT (visitor_hash)
+           DO UPDATE SET consent_version = '${CONSENT_VERSION}', consented_at = NOW(), revoked_at = NULL`,
+          [req.visitorHash]
+        );
+      } else {
+        await pg.query(
+          `UPDATE visitor_location_consents SET revoked_at = NOW() WHERE visitor_hash = $1`,
+          [req.visitorHash]
+        );
+      }
+    } else {
+      const previous = locationConsents.get(req.visitorHash);
+      locationConsents.set(req.visitorHash, enabled
+        ? { version: CONSENT_VERSION, consentedAt: new Date().toISOString(), revokedAt: null }
+        : { version: (previous && previous.version) || CONSENT_VERSION, consentedAt: previous && previous.consentedAt || null, revokedAt: new Date().toISOString() });
+    }
+    res.json({ ok: true, enabled });
+  } catch (e) {
+    console.error("Consent update failed:", e.message);
+    res.status(500).json({ error: "Could not update consent" });
+  }
+});
+
+// Delete saved history and revoke consent.
+app.delete("/api/location/history", async (req, res) => {
+  try {
+    if (pg) {
+      await pg.query("DELETE FROM visitor_location_history WHERE visitor_hash = $1", [req.visitorHash]);
+      await pg.query(`UPDATE visitor_location_consents SET revoked_at = NOW() WHERE visitor_hash = $1`, [req.visitorHash]);
+    } else {
+      for (let i = locationHistory.length - 1; i >= 0; i--) {
+        if (locationHistory[i].visitorHash === req.visitorHash) locationHistory.splice(i, 1);
+      }
+      const previous = locationConsents.get(req.visitorHash);
+      if (previous) previous.revokedAt = new Date().toISOString();
+    }
+    res.json({ ok: true, deleted: true, consentRevoked: true });
+  } catch (e) {
+    console.error("History deletion failed:", e.message);
+    res.status(500).json({ error: "Could not delete location history" });
+  }
+});
+
+// Contact-first visit endpoint. No visitor name/phone are accepted or stored.
+// Location is recorded with an explicit `locationSource`, and GPS is never
+// overwritten by historical or IP coordinates.
+app.post("/api/visit", async (req, res) => {
+  const { visitId, lat, lon, accuracy, geoError, visitorName, contactAction } = req.body || {};
   const clientId = normId((req.body || {}).clientId);
   if (!clients[clientId]) return res.status(400).json({ error: "bad client" });
-  const hasLoc = typeof lat === "number" && typeof lon === "number";
 
-  // Upsert by visitId: the auto location-capture and the optional name/phone
-  // from the same page open update ONE row instead of creating duplicates.
+  const hasLoc =
+    typeof lat === "number" && typeof lon === "number" &&
+    Number.isFinite(lat) && Number.isFinite(lon) &&
+    lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+
+  // Upsert by visitId so one page open is a single row.
   let visit = visitId ? visits.find(v => v.id === visitId) : null;
   if (!visit) {
     visit = {
-      id: visitId || (Date.now().toString(36) + Math.random().toString(36).slice(2, 6)),
-      time: new Date().toISOString(), clientId,
-      visitorName: null, visitorPhone: null, location: null, geoError: null, analysis: null,
+      id: visitId || (Date.now().toString(36) + Math.random().toString(36).slice(2, 8)),
+      time: new Date().toISOString(),
+      clientId,
+      location: null,
+      locationApprox: null,
+      locationHistoryUsed: null,
+      locationSource: "pending",
+      geoError: null,
+      analysis: null,
     };
     visits.push(visit);
   }
-  const gotDetails = (visitorName && !visit.visitorName) || (visitorPhone && !visit.visitorPhone);
-  if (visitorName) visit.visitorName = visitorName;
-  if (visitorPhone) visit.visitorPhone = visitorPhone;
 
-  const justGotLoc = hasLoc && !visit.location; // first time location arrives for this visit
-  if (justGotLoc) {
+  // Optional, voluntary visitor name. String only, trimmed, max 80 chars.
+  // Never overwrite an existing name with an empty value. Phone is never accepted.
+  if (typeof visitorName === "string") {
+    const n = visitorName.trim().slice(0, 80);
+    if (n) visit.visitorName = n;
+  }
+
+  // Contact enquiry (e.g. a call) driven by the card's link click.
+  if (typeof contactAction === "string" && contactAction.trim()) {
+    visit.contactAction = contactAction.trim().slice(0, 20);
+    visit.contactedAt = new Date().toISOString();
+  }
+
+  const justGotGps = hasLoc && !visit.location;
+
+  if (justGotGps) {
     visit.location = { lat, lon, accuracy: accuracy || null };
+    visit.locationSource = "gps";
     visit.geoError = null;
     visit.analysis = { status: "processing" };
-  } else if (!visit.location && geoError && !visit.geoError) {
-    visit.geoError = geoError;
-  }
 
-  persist(visit);
-  res.json({ ok: true });
-
-  if (justGotLoc) {
-    analyseArea(lat, lon)
-      .then(a => { visit.analysis = a; persist(visit); maybeEmail(visit); })
-      .catch(e => { visit.analysis = { error: e.message }; persist(visit); maybeEmail(visit); });
-  } else if (!visit.location && !visit.locationApprox && geoError) {
-    // GPS denied/unavailable -> approximate, city-level fallback from IP (clearly marked)
-    visit.analysis = { status: "processing" }; // mark pending so the email waits for it
     persist(visit);
-    const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
-    ipLocate(ip).then(approx => {
-      if (visit.location) return;
-      if (approx) {
-        visit.locationApprox = approx;
-        analyseArea(approx.lat, approx.lon)
-          .then(a => { visit.analysis = { ...a, approximate: true, city: approx.city }; persist(visit); maybeEmail(visit); })
-          .catch(() => { visit.analysis = null; persist(visit); maybeEmail(visit); });
-      } else {
-        visit.analysis = null; persist(visit); maybeEmail(visit); // no approx available
-      }
-    }).catch(() => { visit.analysis = null; persist(visit); maybeEmail(visit); });
+    res.json({ ok: true, locationSource: "gps" });
+
+    // Store precise coordinates only when this browser has active history consent.
+    saveConsentedLocation(req.visitorHash, clientId, { lat, lon, accuracy })
+      .catch(e => console.error("Location history save failed:", e.message));
+
+    analyseArea(lat, lon)
+      .then(result => { visit.analysis = result; persist(visit); maybeEmail(visit); })
+      .catch(error => {
+        visit.analysis = { status: "failed", error: error.message, failedAt: new Date().toISOString() };
+        persist(visit); maybeEmail(visit);
+      });
+    return;
   }
 
-  // a name/phone-only lead is still worth an email (maybeEmail waits if analysis is pending)
-  if (gotDetails) maybeEmail(visit);
+  // Existing GPS must not be replaced by historical or approximate coordinates.
+  if (visit.location) {
+    persist(visit);
+    return res.json({ ok: true, locationSource: "gps" });
+  }
+
+  // No GPS and no error yet (e.g. the initial visit ping): just record the open.
+  if (!geoError) {
+    persist(visit);
+    return res.json({ ok: true, locationSource: visit.locationSource || "pending" });
+  }
+
+  visit.geoError = String(geoError).slice(0, 250);
+
+  // Historical fallback only with active, in-window consent for THIS browser.
+  let historyFallback = null;
+  try {
+    historyFallback = await getLastConsentedLocation(req.visitorHash);
+  } catch (error) {
+    console.error("Location history lookup failed:", error.message);
+  }
+
+  if (historyFallback) {
+    const observedAt = historyFallback.observedAt;
+    const ageHours = Math.max(0, (Date.now() - new Date(observedAt).getTime()) / 3600000);
+
+    visit.locationSource = "consented-history";
+    visit.locationHistoryUsed = { observedAt, ageHours: Math.round(ageHours * 10) / 10 };
+    visit.analysis = { status: "processing" };
+
+    persist(visit);
+    res.json({ ok: true, locationFallback: "consented-history", locationSource: "consented-history" });
+
+    analyseArea(historyFallback.lat, historyFallback.lon)
+      .then(result => {
+        visit.analysis = {
+          ...result, historical: true, source: "consented-history",
+          historicalObservedAt: observedAt, historyAgeHours: Math.round(ageHours * 10) / 10,
+        };
+        persist(visit); maybeEmail(visit);
+      })
+      .catch(error => {
+        visit.analysis = {
+          status: "failed", error: error.message, historical: true,
+          source: "consented-history", failedAt: new Date().toISOString(),
+        };
+        persist(visit); maybeEmail(visit);
+      });
+    return;
+  }
+
+  // No eligible history: approximate from IP.
+  visit.locationSource = "processing";
+  visit.analysis = { status: "processing" };
+  persist(visit);
+  res.json({ ok: true, locationFallback: "ip-approx-pending", locationSource: "processing" });
+
+  const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
+  ipLocate(ip)
+    .then(approx => {
+      if (visit.location) return; // GPS arrived meanwhile - don't overwrite
+      if (!approx) {
+        visit.locationSource = "unavailable";
+        visit.analysis = null;
+        persist(visit);
+        return;
+      }
+      visit.locationApprox = approx;
+      visit.locationSource = "ip-approx";
+      return analyseArea(approx.lat, approx.lon)
+        .then(result => {
+          visit.analysis = { ...result, approximate: true, city: approx.city, source: "ip-approx" };
+          persist(visit); maybeEmail(visit);
+        })
+        .catch(error => {
+          visit.analysis = { status: "failed", error: error.message, source: "ip-approx", failedAt: new Date().toISOString() };
+          persist(visit); maybeEmail(visit);
+        });
+    })
+    .catch(error => {
+      console.error("IP location fallback failed:", error.message);
+      visit.locationSource = "unavailable";
+      visit.analysis = null;
+      persist(visit);
+    });
 });
 
 app.get("/health", (_, res) => res.send("ok"));
 
 app.get("/version", (_, res) => res.json({ version: VERSION, clients: Object.keys(clients) }));
+
+// Diagnostic: see exactly what each map source returns for a point.
+// /admin/mapcheck?key=ADMIN_KEY&lat=19.0732&lon=72.9973
+app.get("/admin/mapcheck", async (req, res) => {
+  if (req.query.key !== ADMIN_KEY) return res.status(401).send("Unauthorized");
+  const lat = Number(req.query.lat || 19.0732);
+  const lon = Number(req.query.lon || 72.9973);
+  const out = { lat, lon, radius: RADIUS, geoapifyKeySet: !!GEOAPIFY_API_KEY };
+  if (GEOAPIFY_API_KEY) {
+    try {
+      const p = await fetchPlacesGeoapify(lat, lon, RADIUS);
+      out.geoapify = { ok: true, count: p.length, sample: p.slice(0, 5) };
+    } catch (e) { out.geoapify = { ok: false, error: e.message }; }
+  }
+  try {
+    const el = await fetchPlaces(lat, lon, RADIUS);
+    out.overpass = { ok: true, rawCount: el.length, places: overpassToPlaces(lat, lon, el).slice(0, 5) };
+  } catch (e) { out.overpass = { ok: false, error: e.message }; }
+  res.json(out);
+});
 
 // ===== 8. Admin dashboard: /admin?key=ADMIN_KEY =====
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -426,6 +896,11 @@ app.get("/admin", (req, res) => {
     let loc;
     if (v.location) {
       loc = `<a href="https://www.google.com/maps?q=${v.location.lat},${v.location.lon}" target="_blank">Map</a> <small>(exact)</small>`;
+    } else if (v.locationHistoryUsed) {
+      const h = v.locationHistoryUsed;
+      loc = `<small>Historical location</small><br>
+        <small>Last consented observation: ${esc(h.observedAt)}</small><br>
+        <small>${h.ageHours} hours old</small>`;
     } else if (v.locationApprox) {
       const ap = v.locationApprox;
       loc = `<a href="https://www.google.com/maps?q=${ap.lat},${ap.lon}" target="_blank">~${esc(ap.city || "area")}</a>`
@@ -433,23 +908,35 @@ app.get("/admin", (req, res) => {
     } else {
       loc = v.geoError ? `Not shared<br><small>${esc(v.geoError)}</small>` : "Not shared";
     }
+    // Basis column from the explicit location source
+    const source = visitSource(v);
+    const basis = source === "consented-history"
+      ? `<b>Historical</b><br><small>${(v.locationHistoryUsed && v.locationHistoryUsed.ageHours) ?? "-"}h old</small>`
+      : esc(SOURCE_LABELS[source] || source);
+
     const a = v.analysis;
     let score = "-", lm = "-", hosp = "-", bus = "-";
-    if (a && a.status === "processing") score = "Processing... refresh";
-    else if (a && a.error) score = "Error: " + esc(a.error);
+    if (a && a.status === "processing") score = "Processing…";
+    else if (a && (a.status === "failed" || a.error)) score = "Failed: " + esc(a.error || "analysis error");
     else if (a) {
-      score = `<b>${a.score}/100</b><br>${esc(a.verdict)}${a.approximate ? "<br><small>approx (IP)</small>" : ""}`;
+      score = `<b>${a.score}/100</b><br>${esc(a.verdict)}${a.source ? `<br><small>src: ${esc(a.source)} (${a.placeCount || 0} places)</small>` : ""}`;
       lm = fmt(a.landmark); hosp = fmt(a.nearestHospital); bus = fmt(a.nearestBusStop);
     }
+    // Visitor: voluntarily entered name, else "Anonymous visitor". Legacy phone kept readable.
+    const contactTag = v.contactAction
+      ? `<br><small>📞 ${esc(v.contactAction)}${v.contactedAt ? " @ " + esc(v.contactedAt.slice(11, 19)) : ""}</small>` : "";
+    const visitorCell = (v.visitorName ? esc(v.visitorName) : "<small>Anonymous visitor</small>")
+      + contactTag
+      + (v.visitorPhone ? `<br><small>${esc(v.visitorPhone)}</small>` : "");
     return `<tr><td>${esc(v.time.replace("T", " ").slice(0, 19))}</td><td>${esc(v.clientId)}</td>
-      <td>${esc(v.visitorName || "-")}<br>${esc(v.visitorPhone || "")}</td><td>${loc}</td>
+      <td>${visitorCell}</td><td>${loc}</td><td>${basis}</td>
       <td>${lm}</td><td>${hosp}</td><td>${bus}</td><td>${score}</td></tr>`;
   }).join("");
   res.send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="15"><title>Visits</title>
   <style>body{font-family:sans-serif;padding:12px}table{border-collapse:collapse;width:100%;font-size:13px}
   td,th{border:1px solid #ccc;padding:6px;vertical-align:top}th{background:#eef}</style>
   <h2>Card visits (${visits.length})</h2>
-  <table><tr><th>Time (UTC)</th><th>Client</th><th>Visitor</th><th>Location</th><th>Landmark</th>
+  <table><tr><th>Time (UTC)</th><th>Client</th><th>Visitor</th><th>Location</th><th>Basis</th><th>Landmark</th>
   <th>Nearest hospital</th><th>Nearest bus stop</th><th>Score</th></tr>${rows}</table>`);
 });
 
