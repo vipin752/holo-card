@@ -187,9 +187,9 @@ const clients = {
     tagline: "Personal Institutional Engine",
     person: "Vipin",
     role: "Founder",
-    phone: "+91 90000 00000",
-    email: "hello@pietrader.example",
-    website: "https://example.com",
+    phone: "+91 72082 51464",
+    email: "hello@pitrader.in",
+    website: "https://pitrader.in",
     colors: ["#00e5ff", "#a855f7"], // card gradient
   },
 };
