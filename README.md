@@ -47,6 +47,8 @@ On Windows you can also double-click **`start-windows.bat`** (it runs
 | `ADMIN_KEY` | Dashboard password (`/admin?key=...`) | `change-me` |
 | `RADIUS_METERS` | Area analysis radius | `1500` |
 | `DATABASE_URL` | Postgres connection string; file fallback if unset | _(file)_ |
+| `GEOAPIFY_API_KEY` | Primary map/places source (recommended on cloud hosts; Overpass fallback) | _(Overpass only)_ |
+| `OVERPASS_TIMEOUT_MS` | Per-attempt timeout for map lookups | `8000` |
 | `RESEND_API_KEY` | Enable email alerts (with `ALERT_EMAIL`) | _(off)_ |
 | `ALERT_EMAIL` | Where lead alerts are sent | _(off)_ |
 | `ALERT_FROM` | Email sender (free-mail domains auto-ignored) | Resend test sender |
@@ -96,6 +98,13 @@ new key (e.g. `abc`), and change the details. Its link becomes `/c/abc`.
 
 ### Changing the score
 Edit `WEIGHTS` in `server.js` (hospital 5, busStop 3, landmark 2).
+
+### Map data source
+Area analysis uses **Geoapify Places** when `GEOAPIFY_API_KEY` is set, otherwise
+the free **Overpass** mirrors. On cloud hosts (e.g. Render) the free Overpass
+servers often block datacenter IPs (`Map service busy: fetch failed`), so set a
+Geoapify key (free tier, no credit card) for reliable results. Overpass remains
+the automatic fallback.
 
 ---
 

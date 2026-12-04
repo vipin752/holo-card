@@ -92,7 +92,7 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v3.0.1 (Phase 2: location intelligence)";
+const VERSION = "Holo Card v3.1 (Phase 2 + Geoapify)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -413,6 +413,69 @@ function classify(t) {
   return "landmark";
 }
 
+// Normalize Overpass elements into {type, name, distance}
+function overpassToPlaces(lat, lon, elements) {
+  const places = [];
+  for (const el of elements) {
+    const t = el.tags || {};
+    const pLat = el.lat ?? (el.center && el.center.lat);
+    const pLon = el.lon ?? (el.center && el.center.lon);
+    if (pLat == null || pLon == null) continue;
+    places.push({ type: classify(t), name: t.name || null, distance: distM(lat, lon, pLat, pLon) });
+  }
+  return places;
+}
+
+// ===== Geoapify Places (primary when GEOAPIFY_API_KEY is set) =====
+// A keyed API that accepts server/datacenter traffic, unlike the free Overpass
+// mirrors which often block cloud hosts. Falls back to Overpass on any failure.
+const GEOAPIFY_API_KEY = process.env.GEOAPIFY_API_KEY;
+
+function geoapifyType(cats = []) {
+  if (cats.some(c => c.startsWith("healthcare.hospital") || c.startsWith("healthcare.clinic"))) return "hospital";
+  if (cats.some(c => c.startsWith("public_transport.bus"))) return "busStop";
+  return "landmark";
+}
+
+async function fetchPlacesGeoapify(lat, lon, radius) {
+  const cats = [
+    "healthcare.hospital", "healthcare.clinic_or_praxis",
+    "public_transport.bus", "public_transport.train",
+    "tourism.sights", "religion.place_of_worship",
+    "commercial.marketplace", "education", "service.financial",
+  ].join(",");
+  const url = `https://api.geoapify.com/v2/places?categories=${cats}`
+    + `&filter=circle:${lon},${lat},${radius}&bias=proximity:${lon},${lat}`
+    + `&limit=100&apiKey=${GEOAPIFY_API_KEY}`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), OVERPASS_TIMEOUT);
+  try {
+    const r = await fetch(url, { signal: ctrl.signal, headers: { "User-Agent": UA } });
+    if (!r.ok) throw new Error("Geoapify HTTP " + r.status);
+    const data = await r.json();
+    return (data.features || []).map(f => {
+      const p = f.properties || {};
+      const d = typeof p.distance === "number"
+        ? p.distance
+        : distM(lat, lon, p.lat, p.lon);
+      return { type: geoapifyType(p.categories), name: p.name || null, distance: Math.round(d) };
+    }).filter(x => Number.isFinite(x.distance));
+  } finally { clearTimeout(timer); }
+}
+
+// Get area places from the best available source.
+async function getAreaPlaces(lat, lon, radius) {
+  if (GEOAPIFY_API_KEY) {
+    try {
+      const p = await fetchPlacesGeoapify(lat, lon, radius);
+      if (p.length) return p;
+    } catch (e) {
+      console.error("Geoapify failed, falling back to Overpass:", e.message);
+    }
+  }
+  return overpassToPlaces(lat, lon, await fetchPlaces(lat, lon, radius));
+}
+
 // Cache results by ~100 m grid for 15 min, so repeated nearby lookups
 // (e.g. testing the same spot) reuse one map request instead of causing 429s.
 const areaCache = new Map();
@@ -423,15 +486,7 @@ async function analyseArea(lat, lon, radius = RADIUS) {
   const hit = areaCache.get(key);
   if (hit && Date.now() - hit.t < CACHE_TTL) return hit.v;
 
-  const elements = await fetchPlaces(lat, lon, radius);
-  const places = [];
-  for (const el of elements) {
-    const t = el.tags || {};
-    const pLat = el.lat ?? (el.center && el.center.lat);
-    const pLon = el.lon ?? (el.center && el.center.lon);
-    if (pLat == null || pLon == null) continue;
-    places.push({ type: classify(t), name: t.name || null, distance: distM(lat, lon, pLat, pLon) });
-  }
+  const places = await getAreaPlaces(lat, lon, radius);
   places.sort((x, y) => x.distance - y.distance); // near -> far
 
   const used = { hospital: 0, busStop: 0, landmark: 0 };
