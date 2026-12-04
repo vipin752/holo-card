@@ -92,7 +92,7 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v4.7 (exact GPS on first gesture; instant dial)";
+const VERSION = "Holo Card v4.8 (admin clear-all data)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -885,6 +885,30 @@ app.get("/health", (_, res) => res.send("ok"));
 
 app.get("/version", (_, res) => res.json({ version: VERSION, clients: Object.keys(clients) }));
 
+// Clear ALL data: empties the DB tables AND the in-memory state (no restart
+// needed, no table drops). Protected by ADMIN_KEY. POST only (destructive).
+app.post("/admin/clear", async (req, res) => {
+  if (req.query.key !== ADMIN_KEY) return res.status(401).send("Unauthorized");
+  try {
+    if (pg) {
+      await pg.query("DELETE FROM visits");
+      await pg.query("DELETE FROM visitor_location_history");
+      await pg.query("DELETE FROM visitor_location_consents");
+    } else {
+      try { fs.writeFileSync(DATA_FILE, "[]"); } catch (_) {}
+    }
+    visits.length = 0;
+    locationHistory.length = 0;
+    locationConsents.clear();
+    areaCache.clear();
+    console.log("ALL DATA CLEARED via /admin/clear");
+    res.json({ ok: true, cleared: true });
+  } catch (e) {
+    console.error("clear failed:", e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // Diagnostic: see exactly what each map source returns for a point.
 // /admin/mapcheck?key=ADMIN_KEY&lat=19.0732&lon=72.9973
 app.get("/admin/mapcheck", async (req, res) => {
@@ -951,12 +975,23 @@ app.get("/admin", (req, res) => {
       <td>${visitorCell}</td><td>${loc}</td><td>${basis}</td>
       <td>${lm}</td><td>${hosp}</td><td>${bus}</td><td>${score}</td></tr>`;
   }).join("");
+  const key = encodeURIComponent(req.query.key);
   res.send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="15"><title>Visits</title>
   <style>body{font-family:sans-serif;padding:12px}table{border-collapse:collapse;width:100%;font-size:13px}
-  td,th{border:1px solid #ccc;padding:6px;vertical-align:top}th{background:#eef}</style>
-  <h2>Card visits (${visits.length})</h2>
+  td,th{border:1px solid #ccc;padding:6px;vertical-align:top}th{background:#eef}
+  #clr{background:#b91c1c;color:#fff;border:0;border-radius:6px;padding:8px 12px;cursor:pointer;font-weight:600}</style>
+  <h2 style="display:flex;justify-content:space-between;align-items:center">Card visits (${visits.length})
+    <button id="clr" onclick="clearAll()">Clear all data</button></h2>
   <table><tr><th>Time (UTC)</th><th>Client</th><th>Visitor</th><th>Location</th><th>Basis</th><th>Landmark</th>
-  <th>Nearest hospital</th><th>Nearest bus stop</th><th>Score</th></tr>${rows}</table>`);
+  <th>Nearest hospital</th><th>Nearest bus stop</th><th>Score</th></tr>${rows}</table>
+  <script>
+    async function clearAll(){
+      if(!confirm("Delete ALL visits, location history and consents? This cannot be undone.")) return;
+      const r = await fetch("/admin/clear?key=${key}", { method:"POST" });
+      if(r.ok){ alert("All data cleared."); location.reload(); }
+      else { alert("Clear failed: " + r.status); }
+    }
+  </script>`);
 });
 
 if (require.main === module) {
