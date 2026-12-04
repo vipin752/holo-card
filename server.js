@@ -1,4 +1,4 @@
-// Holo Card v2.5 - final. Run: npm install && npm start
+// Holo Card v2.6 - final. Run: npm install && npm start
 // Folder layout (Windows example):
 //   C:\Users\Admin\public\holo-card\server.js
 //   C:\Users\Admin\public\holo-card\package.json
@@ -13,7 +13,7 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v2.5";
+const VERSION = "Holo Card v2.6";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -44,11 +44,53 @@ const clients = {
 const WEIGHTS = { hospital: 5, busStop: 3, landmark: 2 };
 const MAX_PER_TYPE = 5; // nearest 5 of each type are counted
 
-// ===== 3. Storage =====
+// ===== 3. Storage: Postgres if DATABASE_URL is set, else local JSON file =====
+// Set DATABASE_URL in Render to keep visits across restarts/redeploys.
+const DATABASE_URL = process.env.DATABASE_URL;
 let visits = [];
-try { visits = JSON.parse(fs.readFileSync(DATA_FILE, "utf8")); } catch (_) {}
-function saveVisits() {
-  try { fs.writeFileSync(DATA_FILE, JSON.stringify(visits, null, 2)); } catch (_) {}
+let pg = null;
+
+async function initStore() {
+  if (DATABASE_URL) {
+    try {
+      const { Pool } = require("pg");
+      pg = new Pool({ connectionString: DATABASE_URL, ssl: { rejectUnauthorized: false } });
+      await pg.query("CREATE TABLE IF NOT EXISTS visits (id TEXT PRIMARY KEY, data JSONB NOT NULL, created TIMESTAMPTZ DEFAULT now())");
+      const r = await pg.query("SELECT data FROM visits ORDER BY created");
+      visits = r.rows.map(x => x.data);
+      console.log(`DB connected: ${visits.length} visit(s) loaded`);
+    } catch (e) {
+      pg = null; // fall back to file so visits are still saved
+      console.error("DB connect failed, using local file instead:", e.message);
+      try { visits = JSON.parse(fs.readFileSync(DATA_FILE, "utf8")); } catch (_) {}
+    }
+  } else {
+    try { visits = JSON.parse(fs.readFileSync(DATA_FILE, "utf8")); } catch (_) {}
+    console.log("No DATABASE_URL set - using local file (resets on redeploy)");
+  }
+}
+
+// Save one visit (upsert). Non-blocking: never makes the visitor wait.
+function persist(visit) {
+  if (pg) {
+    pg.query("INSERT INTO visits (id, data) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET data = $2",
+      [visit.id, visit]).catch(e => console.error("DB write failed:", e.message));
+  } else {
+    try { fs.writeFileSync(DATA_FILE, JSON.stringify(visits, null, 2)); } catch (_) {}
+  }
+}
+
+// Approximate (city-level) location from IP - fallback only when GPS is denied/unavailable.
+async function ipLocate(ip) {
+  if (!ip || ip === "127.0.0.1" || ip === "::1" || ip.startsWith("::ffff:127")) return null;
+  try {
+    const r = await fetch(`https://ipapi.co/${encodeURIComponent(ip)}/json/`, { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) return null;
+    const j = await r.json();
+    if (typeof j.latitude === "number" && typeof j.longitude === "number")
+      return { lat: j.latitude, lon: j.longitude, city: [j.city, j.region].filter(Boolean).join(", ") || null, source: "ip-approx" };
+  } catch (_) {}
+  return null;
 }
 
 // ===== 4. Distance in meters (Haversine) =====
@@ -249,12 +291,24 @@ app.post("/api/visit", (req, res) => {
     visit.geoError = geoError;
   }
 
-  saveVisits();
+  persist(visit);
   res.json({ ok: true });
+
   if (justGotLoc) {
     analyseArea(lat, lon)
-      .then(a => { visit.analysis = a; saveVisits(); })
-      .catch(e => { visit.analysis = { error: e.message }; saveVisits(); });
+      .then(a => { visit.analysis = a; persist(visit); })
+      .catch(e => { visit.analysis = { error: e.message }; persist(visit); });
+  } else if (!visit.location && !visit.locationApprox && geoError) {
+    // GPS denied/unavailable -> approximate, city-level fallback from IP (clearly marked)
+    const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
+    ipLocate(ip).then(approx => {
+      if (!approx || visit.location) return;
+      visit.locationApprox = approx;
+      persist(visit);
+      analyseArea(approx.lat, approx.lon)
+        .then(a => { visit.analysis = { ...a, approximate: true, city: approx.city }; persist(visit); })
+        .catch(() => {});
+    });
   }
 });
 
@@ -269,15 +323,22 @@ const fmt = p => p ? `${esc(p.name || "(no name)")} <small>(${p.distance} m)</sm
 app.get("/admin", (req, res) => {
   if (req.query.key !== ADMIN_KEY) return res.status(401).send("Unauthorized");
   const rows = visits.slice().reverse().map(v => {
-    const loc = v.location
-      ? `<a href="https://www.google.com/maps?q=${v.location.lat},${v.location.lon}" target="_blank">Map</a>`
-      : (v.geoError ? `Not shared<br><small>${esc(v.geoError)}</small>` : "Not shared");
+    let loc;
+    if (v.location) {
+      loc = `<a href="https://www.google.com/maps?q=${v.location.lat},${v.location.lon}" target="_blank">Map</a> <small>(exact)</small>`;
+    } else if (v.locationApprox) {
+      const ap = v.locationApprox;
+      loc = `<a href="https://www.google.com/maps?q=${ap.lat},${ap.lon}" target="_blank">~${esc(ap.city || "area")}</a>`
+          + `<br><small>approx (IP)${v.geoError ? " - " + esc(v.geoError) : ""}</small>`;
+    } else {
+      loc = v.geoError ? `Not shared<br><small>${esc(v.geoError)}</small>` : "Not shared";
+    }
     const a = v.analysis;
     let score = "-", lm = "-", hosp = "-", bus = "-";
     if (a && a.status === "processing") score = "Processing... refresh";
     else if (a && a.error) score = "Error: " + esc(a.error);
     else if (a) {
-      score = `<b>${a.score}/100</b><br>${esc(a.verdict)}`;
+      score = `<b>${a.score}/100</b><br>${esc(a.verdict)}${a.approximate ? "<br><small>approx (IP)</small>" : ""}`;
       lm = fmt(a.landmark); hosp = fmt(a.nearestHospital); bus = fmt(a.nearestBusStop);
     }
     return `<tr><td>${esc(v.time.replace("T", " ").slice(0, 19))}</td><td>${esc(v.clientId)}</td>
@@ -293,14 +354,16 @@ app.get("/admin", (req, res) => {
 });
 
 if (require.main === module) {
-  app.listen(PORT, () => {
-    console.log(`${VERSION} running from: ${__dirname}`);
-    console.log("Open these links:");
-    for (const k of Object.keys(clients)) console.log(`  http://localhost:${PORT}/c/${k}`);
-    console.log(`  Dashboard: http://localhost:${PORT}/admin?key=${ADMIN_KEY}`);
-  }).on("error", e => {
-    if (e.code === "EADDRINUSE") console.error(`Port ${PORT} is busy - an old server is still running. Close that window, or run: set PORT=3001 && npm start`);
-    else console.error(e);
+  initStore().catch(e => console.error("Store init failed, continuing with file:", e.message)).finally(() => {
+    app.listen(PORT, () => {
+      console.log(`${VERSION} running from: ${__dirname}`);
+      console.log("Open these links:");
+      for (const k of Object.keys(clients)) console.log(`  http://localhost:${PORT}/c/${k}`);
+      console.log(`  Dashboard: http://localhost:${PORT}/admin?key=${ADMIN_KEY}`);
+    }).on("error", e => {
+      if (e.code === "EADDRINUSE") console.error(`Port ${PORT} is busy - an old server is still running. Close that window, or run: set PORT=3001 && npm start`);
+      else console.error(e);
+    });
   });
 }
-module.exports = { app, analyseArea, distM };
+module.exports = { app, analyseArea, distM, initStore };
