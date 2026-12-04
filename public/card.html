@@ -39,10 +39,31 @@
   <div class="box">
     <b>See offers near you</b>
     <div class="result" id="result">Finding offers near you…</div>
+
+    <label style="display:block;margin:12px 0;font-size:13px;color:#cbd5e1">
+      <input type="checkbox" id="rememberLocation" style="width:auto;margin-right:6px">
+      Remember my location on this browser for future visits.
+    </label>
+
+    <div class="note">
+      Optional. If you enable this, a previously shared location may be used
+      for area recommendations when you deny GPS on a later visit.
+      It will be labelled as historical, not your current location.
+    </div>
+
+    <div id="historyStatus" class="note"></div>
+
     <input id="vname" placeholder="Your name (optional)">
     <input id="vphone" placeholder="Your phone (optional)" inputmode="tel">
     <button id="go">Share my location</button>
     <div class="note">We use your current location once to show offers for your area. We do not track you.</div>
+
+    <button id="revokeHistory" type="button" style="background:#334155;color:white;margin-top:8px">
+      Stop using saved location history
+    </button>
+    <button id="deleteHistory" type="button" style="background:#7f1d1d;color:white;margin-top:8px">
+      Delete my saved location history
+    </button>
   </div>
 </div>
 <script>
@@ -61,6 +82,63 @@
     ? crypto.randomUUID()
     : Date.now().toString(36) + Math.random().toString(36).slice(2);
   let captured = null;   // holds coords once we have them
+
+  // ===== Phase 2: location-history consent controls =====
+  async function loadHistoryConsent() {
+    try {
+      const r = await fetch("/api/location/consent");
+      const data = await r.json();
+      $("rememberLocation").checked = !!data.enabled;
+      $("historyStatus").textContent = data.enabled
+        ? "Location history is enabled on this browser."
+        : "Location history is currently disabled.";
+    } catch (e) {
+      $("historyStatus").textContent = "Could not check location-history settings.";
+    }
+  }
+
+  $("rememberLocation").addEventListener("change", async () => {
+    const enabled = $("rememberLocation").checked;
+    try {
+      const r = await fetch("/api/location/consent", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled })
+      });
+      if (!r.ok) throw new Error("Consent update failed");
+      $("historyStatus").textContent = enabled
+        ? "Location history enabled. Your next shared GPS location can be remembered."
+        : "Location history disabled. Previously stored history will not be used.";
+    } catch (e) {
+      $("rememberLocation").checked = !enabled;
+      $("historyStatus").textContent = "Could not update your consent. Please try again.";
+    }
+  });
+
+  $("revokeHistory").addEventListener("click", async () => {
+    try {
+      const r = await fetch("/api/location/consent", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: false })
+      });
+      if (!r.ok) throw new Error("Revocation failed");
+      $("rememberLocation").checked = false;
+      $("historyStatus").textContent = "Consent revoked. Saved history will no longer be used.";
+    } catch (e) {
+      $("historyStatus").textContent = "Could not revoke consent. Please try again.";
+    }
+  });
+
+  $("deleteHistory").addEventListener("click", async () => {
+    if (!confirm("Delete your saved location history and revoke consent?")) return;
+    try {
+      const r = await fetch("/api/location/history", { method: "DELETE" });
+      if (!r.ok) throw new Error("Deletion failed");
+      $("rememberLocation").checked = false;
+      $("historyStatus").textContent = "Saved location history deleted and consent revoked.";
+    } catch (e) {
+      $("historyStatus").textContent = "Could not delete history. Please try again.";
+    }
+  });
 
   function send(extra, msg) {
     const body = JSON.stringify({ visitId, clientId, visitorName: $("vname").value, visitorPhone: $("vphone").value, ...extra });
@@ -124,6 +202,7 @@
   // single request so a one-time "Allow this time" works (two competing
   // requests broke it before).
   async function onOpen() {
+    await loadHistoryConsent();
     send({}, null);        // records the page open as a visit (location fills in later)
     let state = null;
     if (navigator.permissions && navigator.permissions.query) {
