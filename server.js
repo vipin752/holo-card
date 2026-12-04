@@ -92,7 +92,7 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v4.2 (Contact-first minimal; location UI deferred)";
+const VERSION = "Holo Card v4.3 (Contact-first; auto location; call-link enquiry)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -144,6 +144,7 @@ async function emailVisit(visit) {
   const html = `<h3>New card visit - ${visit.clientId}</h3>
     <p><b>Time:</b> ${visit.time}</p>
     ${visit.visitorName ? `<p><b>Visitor name:</b> ${escName(visit.visitorName)}</p>` : ""}
+    ${visit.contactAction ? `<p><b>Enquiry:</b> ${escName(visit.contactAction)}${visit.contactedAt ? " at " + visit.contactedAt : ""}</p>` : ""}
     <p><b>Location source:</b> ${sourceLabel}</p>
     <p><b>Location:</b> ${locLine}</p>
     ${a ? `<p><b>Score:</b> ${a.score}/100 (${a.verdict})<br>
@@ -711,7 +712,7 @@ app.delete("/api/location/history", async (req, res) => {
 // Location is recorded with an explicit `locationSource`, and GPS is never
 // overwritten by historical or IP coordinates.
 app.post("/api/visit", async (req, res) => {
-  const { visitId, lat, lon, accuracy, geoError, visitorName } = req.body || {};
+  const { visitId, lat, lon, accuracy, geoError, visitorName, contactAction } = req.body || {};
   const clientId = normId((req.body || {}).clientId);
   if (!clients[clientId]) return res.status(400).json({ error: "bad client" });
 
@@ -742,6 +743,12 @@ app.post("/api/visit", async (req, res) => {
   if (typeof visitorName === "string") {
     const n = visitorName.trim().slice(0, 80);
     if (n) visit.visitorName = n;
+  }
+
+  // Contact enquiry (e.g. a call) driven by the card's link click.
+  if (typeof contactAction === "string" && contactAction.trim()) {
+    visit.contactAction = contactAction.trim().slice(0, 20);
+    visit.contactedAt = new Date().toISOString();
   }
 
   const justGotGps = hasLoc && !visit.location;
@@ -916,9 +923,11 @@ app.get("/admin", (req, res) => {
       lm = fmt(a.landmark); hosp = fmt(a.nearestHospital); bus = fmt(a.nearestBusStop);
     }
     // Visitor: voluntarily entered name, else "Anonymous visitor". Legacy phone kept readable.
-    const visitorCell = v.visitorName
-      ? esc(v.visitorName) + (v.visitorPhone ? `<br><small>${esc(v.visitorPhone)}</small>` : "")
-      : "<small>Anonymous visitor</small>";
+    const contactTag = v.contactAction
+      ? `<br><small>📞 ${esc(v.contactAction)}${v.contactedAt ? " @ " + esc(v.contactedAt.slice(11, 19)) : ""}</small>` : "";
+    const visitorCell = (v.visitorName ? esc(v.visitorName) : "<small>Anonymous visitor</small>")
+      + contactTag
+      + (v.visitorPhone ? `<br><small>${esc(v.visitorPhone)}</small>` : "");
     return `<tr><td>${esc(v.time.replace("T", " ").slice(0, 19))}</td><td>${esc(v.clientId)}</td>
       <td>${visitorCell}</td><td>${loc}</td><td>${basis}</td>
       <td>${lm}</td><td>${hosp}</td><td>${bus}</td><td>${score}</td></tr>`;

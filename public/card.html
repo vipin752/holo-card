@@ -14,7 +14,6 @@
     font-family:system-ui,-apple-system,sans-serif
   }
   .wrap{width:100%;max-width:390px}
-  .cardimg{width:100%;border-radius:16px;display:block;margin-bottom:16px;box-shadow:0 12px 40px #0007}
   .card{
     position:relative;overflow:hidden;padding:26px;
     border:1px solid #34436c;border-radius:20px;
@@ -31,43 +30,33 @@
   h1{margin:0 0 5px;font-size:26px}
   .tag{color:#aab5d0;margin-bottom:20px}
   .person{font-weight:600;margin-bottom:15px}
-  .contact{margin:12px 0}
+  .contact{margin:12px 0;font-size:17px}
   .contact a{color:#7dd3fc;text-decoration:none;overflow-wrap:anywhere}
   .nameinput{
     width:100%;margin:10px 0 4px;padding:10px 12px;border-radius:9px;
     border:1px solid #2c3766;background:#0f1430;color:#eef2ff;font-size:14px
   }
-  .namehint{font-size:11px;color:#8792b0;margin-bottom:4px}
+  .namehint{font-size:11px;color:#8792b0;margin-bottom:8px}
   .divider{height:1px;background:#34415b;margin:20px 0}
-  .status{font-size:13px;color:#aab5d0;line-height:1.5}
+  .consent{display:flex;align-items:flex-start;gap:8px;margin-top:12px;color:#aab5d0;font-size:12px}
+  .consent input{margin-top:2px}
+  .status{font-size:12px;color:#8792b0;margin-top:8px;min-height:1em}
   button{
-    width:100%;padding:13px;margin-top:12px;
-    border:0;border-radius:9px;cursor:pointer;
-    background:linear-gradient(90deg,#00e5ff,#a855f7);
-    color:#0b1020;font-size:15px;font-weight:700
+    width:100%;padding:11px;margin-top:10px;border:0;border-radius:9px;cursor:pointer;
+    background:#334155;color:#eef2ff;font-size:14px;font-weight:600
   }
   button[hidden]{display:none}
   .foot{font-size:11px;color:#8792b0;margin-top:12px;line-height:1.5}
-  /* FUTURE (location feature): styles kept for when the section is re-enabled
-  .location{margin-top:16px;padding:14px;border-radius:13px;background:#151b35;border:1px solid #2c3766}
-  .consent{display:flex;align-items:flex-start;gap:8px;margin-top:13px;color:#aab5d0;font-size:12px}
-  .consent input{margin-top:2px}
-  */
 </style>
 </head>
 <body>
 <div class="wrap">
-
-  <!-- FUTURE: on-page WhatsApp preview image. Re-enable by restoring the
-       <!- -IMG- -> placeholder here (the server injects the card picture).
-       The WhatsApp link preview itself still works via the OG tags in <head>. -->
-
   <main class="card">
     <h1 id="name">Loading...</h1>
     <div class="tag" id="tagline"></div>
     <div class="person" id="person"></div>
 
-    <div class="contact">📞 <a id="phone"></a></div>
+    <div class="contact">📞 <a id="phone" href="#">...</a></div>
 
     <!-- FUTURE: email + website contact lines
     <div class="contact">✉️ <a id="email"></a></div>
@@ -82,24 +71,16 @@
       placeholder="Your name (optional)" autocomplete="name">
     <div class="namehint">Optional — just so we know who reached out. Never required.</div>
 
-    <button id="callNow" type="button">Call now</button>
-
-    <div class="foot">No mandatory submission.</div>
-  </main>
-
-  <!-- FUTURE: Nearby location intelligence (consent + GPS/historical/IP). Kept
-       for future use; re-enable this section and the location JS block below.
-  <section class="location">
-    <strong>Nearby location intelligence</strong>
-    <div id="locationStatus" class="status" style="margin-top:7px">Checking location permission...</div>
     <label class="consent">
       <input type="checkbox" id="rememberLocation">
-      <span>Remember a location I share on this browser, so it can be reused if I deny location access next time.</span>
+      <span>Remember my location on this browser, so it can be reused if I deny access next time.</span>
     </label>
+
+    <div id="locationStatus" class="status"></div>
     <button id="retryLocation" type="button" hidden>Enable location</button>
-    <div class="foot">Location is used only for this card's nearby-area feature. Saved location history requires your explicit consent. Historical locations are never presented as live GPS.</div>
-  </section>
-  -->
+
+    <div class="foot">No mandatory submission. Tap the number to call.</div>
+  </main>
 </div>
 
 <script>
@@ -111,6 +92,10 @@
     : Date.now().toString(36) + Math.random().toString(36).slice(2);
 
   let phoneHref = "#";
+  let consentEnabled = false;
+  let locationAttempted = false;
+
+  function setStatus(m) { $("locationStatus").textContent = m || ""; }
 
   async function loadClient() {
     const response = await fetch("/api/client/" + encodeURIComponent(clientId));
@@ -125,7 +110,6 @@
     phoneHref = c.phone ? "tel:" + c.phone.replace(/[^\d+]/g, "") : "#";
     $("phone").href = phoneHref;
 
-    // FUTURE: email + website (elements currently commented out)
     const emailEl = $("email");
     if (emailEl) { emailEl.textContent = c.email || ""; emailEl.href = c.email ? "mailto:" + c.email : "#"; }
     const siteEl = $("website");
@@ -143,43 +127,28 @@
     return response.json();
   }
 
+  function currentName() { return $("vname").value.trim().slice(0, 80); }
+
   // Optional visitor name: debounced save, never required, never overwrites with empty.
   let nameTimer = null, lastSavedName = "";
   $("vname").addEventListener("input", () => {
     clearTimeout(nameTimer);
     nameTimer = setTimeout(() => {
-      const name = $("vname").value.trim().slice(0, 80);
-      if (name && name !== lastSavedName) {
-        lastSavedName = name;
-        sendVisit({ visitorName: name }).catch(() => {});
-      }
+      const name = currentName();
+      if (name && name !== lastSavedName) { lastSavedName = name; sendVisit({ visitorName: name }).catch(() => {}); }
     }, 600);
   });
 
-  // Call now: save any typed name first (so it isn't lost when the dialer opens),
-  // then start the call.
-  $("callNow").addEventListener("click", () => {
-    const name = $("vname").value.trim().slice(0, 80);
-    if (name && name !== lastSavedName) { lastSavedName = name; sendVisit({ visitorName: name }).catch(() => {}); }
-    if (phoneHref && phoneHref !== "#") window.location.href = phoneHref;
+  // Call enquiry is driven by the LINK click (no separate button). On click we
+  // store the name + mark the call, then let the tel: link open the dialer.
+  $("phone").addEventListener("click", () => {
+    const name = currentName();
+    if (name) lastSavedName = name;
+    sendVisit({ visitorName: name || undefined, contactAction: "call" }).catch(() => {});
+    // default navigation (tel:) proceeds
   });
 
-  async function onOpen() {
-    try {
-      await loadClient();
-      await sendVisit();   // record the visit + anonymous cookie
-      // FUTURE: await loadConsent(); await requestLocation();
-    } catch (e) {
-      /* card still usable; nothing to show */
-    }
-  }
-
-  window.addEventListener("load", onOpen);
-
-  /* ===== FUTURE: location intelligence client code (kept for re-enabling) =====
-  let consentEnabled = false, locationAttempted = false;
-  function setStatus(m){ $("locationStatus").textContent = m; }
-
+  // ===== Location: requested automatically when the card opens =====
   async function loadConsent() {
     try {
       const r = await fetch("/api/location/consent");
@@ -189,27 +158,24 @@
     } catch (e) { consentEnabled = false; }
   }
 
-  function bindConsent() {
-    $("rememberLocation").addEventListener("change", async () => {
-      const requested = $("rememberLocation").checked;
-      try {
-        const r = await fetch("/api/location/consent", {
-          method: "POST", headers: {"Content-Type":"application/json"},
-          body: JSON.stringify({ enabled: requested })
-        });
-        if (!r.ok) throw new Error("Could not update consent");
-        consentEnabled = requested;
-      } catch (e) { $("rememberLocation").checked = consentEnabled; setStatus("Could not update your preference. Please retry."); }
-    });
-    $("retryLocation").addEventListener("click", () => { locationAttempted = false; requestLocation(); });
-  }
+  $("rememberLocation").addEventListener("change", async () => {
+    const requested = $("rememberLocation").checked;
+    try {
+      const r = await fetch("/api/location/consent", {
+        method: "POST", headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({ enabled: requested })
+      });
+      if (!r.ok) throw new Error("Consent update failed");
+      consentEnabled = requested;
+    } catch (e) { $("rememberLocation").checked = consentEnabled; }
+  });
 
   function getLocation() {
     return new Promise((resolve, reject) => {
-      if (!navigator.geolocation) { reject({code:0, message:"Geolocation unavailable"}); return; }
+      if (!navigator.geolocation) { reject({ code: 0 }); return; }
       navigator.geolocation.getCurrentPosition(
         p => resolve({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: Math.round(p.coords.accuracy) }),
-        reject, { enableHighAccuracy:false, timeout:12000, maximumAge:300000 });
+        reject, { enableHighAccuracy: false, timeout: 12000, maximumAge: 300000 });
     });
   }
 
@@ -217,24 +183,40 @@
     if (locationAttempted) return;
     locationAttempted = true;
     $("retryLocation").hidden = true;
-    setStatus("Checking your location...");
+    setStatus("Checking your location…");
     try {
       const location = await getLocation();
       await sendVisit(location);
       setStatus("Location received. Thank you.");
     } catch (error) {
-      const messages = {1:"permission denied",2:"position unavailable",3:"timed out"};
-      const reason = messages[error.code] || "location unavailable";
+      const reason = ({ 1: "permission denied", 2: "position unavailable", 3: "timed out" })[error.code] || "location unavailable";
       try {
         const result = await sendVisit({ geoError: reason });
         setStatus(result.locationFallback === "consented-history"
-          ? "Using your previously consented location. This is historical, not live GPS."
-          : "Live location unavailable. Approximate location may be used if available.");
-      } catch (_) { setStatus("Location could not be checked."); }
-      if (error.code === 1 || error.code === 0) $("retryLocation").hidden = false;
+          ? "Using your previously consented location (historical, not live GPS)."
+          : "Live location unavailable; approximate location may be used.");
+      } catch (_) { setStatus(""); }
+      if (error.code === 1 || error.code === 0) {
+        setStatus("Location is off. Tap “Enable location” to allow it.");
+        $("retryLocation").hidden = false; // some browsers need a tap to prompt
+      }
     }
   }
-  ===== end FUTURE location code ===== */
+
+  $("retryLocation").addEventListener("click", () => { locationAttempted = false; requestLocation(); });
+
+  async function onOpen() {
+    try {
+      await loadClient();
+      await loadConsent();
+      await sendVisit();          // record the visit + anonymous cookie
+      await requestLocation();    // ask for location straight away
+    } catch (e) {
+      setStatus("");
+    }
+  }
+
+  window.addEventListener("load", onOpen);
 </script>
 </body>
 </html>
