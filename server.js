@@ -1,4 +1,4 @@
-// Holo Card v2.4 - final. Run: npm install && npm start
+// Holo Card v2.5 - final. Run: npm install && npm start
 // Folder layout (Windows example):
 //   C:\Users\Admin\public\holo-card\server.js
 //   C:\Users\Admin\public\holo-card\package.json
@@ -13,7 +13,7 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v2.4";
+const VERSION = "Holo Card v2.5";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -221,22 +221,37 @@ app.get("/api/client/:clientId", (req, res) => {
 
 // Respond instantly; analysis runs in background
 app.post("/api/visit", (req, res) => {
-  const { lat, lon, accuracy, visitorName, visitorPhone, geoError } = req.body || {};
+  const { visitId, lat, lon, accuracy, visitorName, visitorPhone, geoError } = req.body || {};
   const clientId = normId((req.body || {}).clientId);
   if (!clients[clientId]) return res.status(400).json({ error: "bad client" });
   const hasLoc = typeof lat === "number" && typeof lon === "number";
-  const visit = {
-    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-    time: new Date().toISOString(), clientId,
-    visitorName: visitorName || null, visitorPhone: visitorPhone || null,
-    location: hasLoc ? { lat, lon, accuracy: accuracy || null } : null,
-    geoError: !hasLoc ? (geoError || null) : null,
-    analysis: hasLoc ? { status: "processing" } : null,
-  };
-  visits.push(visit);
+
+  // Upsert by visitId: the auto location-capture and the optional name/phone
+  // from the same page open update ONE row instead of creating duplicates.
+  let visit = visitId ? visits.find(v => v.id === visitId) : null;
+  if (!visit) {
+    visit = {
+      id: visitId || (Date.now().toString(36) + Math.random().toString(36).slice(2, 6)),
+      time: new Date().toISOString(), clientId,
+      visitorName: null, visitorPhone: null, location: null, geoError: null, analysis: null,
+    };
+    visits.push(visit);
+  }
+  if (visitorName) visit.visitorName = visitorName;
+  if (visitorPhone) visit.visitorPhone = visitorPhone;
+
+  const justGotLoc = hasLoc && !visit.location; // first time location arrives for this visit
+  if (justGotLoc) {
+    visit.location = { lat, lon, accuracy: accuracy || null };
+    visit.geoError = null;
+    visit.analysis = { status: "processing" };
+  } else if (!visit.location && geoError && !visit.geoError) {
+    visit.geoError = geoError;
+  }
+
   saveVisits();
   res.json({ ok: true });
-  if (hasLoc) {
+  if (justGotLoc) {
     analyseArea(lat, lon)
       .then(a => { visit.analysis = a; saveVisits(); })
       .catch(e => { visit.analysis = { error: e.message }; saveVisits(); });

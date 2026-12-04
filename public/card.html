@@ -38,11 +38,11 @@
   </div>
   <div class="box">
     <b>See offers near you</b>
+    <div class="result" id="result">Finding offers near you…</div>
     <input id="vname" placeholder="Your name (optional)">
     <input id="vphone" placeholder="Your phone (optional)" inputmode="tel">
-    <button id="go">Show nearby offers</button>
-    <div class="note">We use your current location once, only if you tap Allow, to show offers for your area. We do not track you.</div>
-    <div class="result" id="result"></div>
+    <button id="go">Share my location</button>
+    <div class="note">We use your current location once to show offers for your area. We do not track you.</div>
   </div>
 </div>
 <script>
@@ -55,11 +55,17 @@
     $("website").textContent = c.website; $("website").href = c.website;
   }).catch(() => {});
 
+  // one id per page open, so the auto-capture and the optional name/phone
+  // update the SAME visit instead of creating duplicate rows
+  const visitId = (self.crypto && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : Date.now().toString(36) + Math.random().toString(36).slice(2);
+  let captured = null;   // holds coords once we have them
+
   function send(extra, msg) {
-    const body = JSON.stringify({ clientId, visitorName: $("vname").value, visitorPhone: $("vphone").value, ...extra });
-    // fire and forget - user never waits for the area analysis
+    const body = JSON.stringify({ visitId, clientId, visitorName: $("vname").value, visitorPhone: $("vphone").value, ...extra });
     fetch("/api/visit", { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: true }).catch(() => {});
-    $("result").textContent = msg || "Thank you! We'll share offers for your area shortly.";
+    if (msg != null) $("result").textContent = msg;
   }
 
   function getLoc(opts) {
@@ -69,9 +75,10 @@
         reject, opts));
   }
 
-  $("go").onclick = async () => {
-    $("go").disabled = true; $("result").textContent = "Getting your location…";
-    if (!navigator.geolocation) return send({ geoError: "browser has no geolocation" });
+  async function askLocation() {
+    $("go").disabled = true;
+    $("result").textContent = "Finding offers near you…";
+    if (!navigator.geolocation) { send({ geoError: "browser has no geolocation" }, "Thank you!"); return; }
     try {
       let loc;
       try {
@@ -79,20 +86,29 @@
         loc = await getLoc({ enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 });
       } catch (e1) {
         if (e1.code === 1) throw e1;            // permission denied -> do not retry
-        // 2nd try: GPS, longer wait
-        loc = await getLoc({ enableHighAccuracy: true, timeout: 25000, maximumAge: 0 });
+        loc = await getLoc({ enableHighAccuracy: true, timeout: 25000, maximumAge: 0 }); // 2nd try: GPS
       }
-      send(loc);
+      captured = loc;
+      send(loc, "Thank you! We'll share offers for your area shortly.");
+      $("go").textContent = "Location shared ✓"; $("go").disabled = true;
     } catch (e) {
       const why = { 1: "permission denied", 2: "position unavailable", 3: "timed out" };
-      send({ geoError: (why[e.code] || "error") + (e.message ? " - " + e.message : "") },
-           "Thank you!");
-      if (e.code === 2 || e.code === 3) {
-        $("result").textContent = "We couldn't read your location. Please turn on Location/GPS on your phone, then tap the button again.";
-        $("go").disabled = false;
-      }
+      send({ geoError: (why[e.code] || "error") + (e.message ? " - " + e.message : "") }, null);
+      $("result").textContent = e.code === 1
+        ? "Location is blocked for this page. Enable location for this site in your browser, then tap “Share my location”."
+        : "Couldn't read your location. Please turn on Location/GPS on your phone, then tap “Share my location”.";
+      $("go").disabled = false; $("go").textContent = "Share my location";
     }
+  }
+
+  // Button: if we already have the location, just save name/phone; else ask again.
+  $("go").onclick = () => {
+    if (captured) { send(captured, "Thank you! Saved."); $("go").disabled = true; $("go").textContent = "Saved ✓"; }
+    else askLocation();
   };
+
+  // Ask for location as soon as the card opens.
+  window.addEventListener("load", askLocation);
 </script>
 </body>
 </html>
