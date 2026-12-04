@@ -92,7 +92,7 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v3.5 (Phase 2 + 7-day history cap)";
+const VERSION = "Holo Card v4.1 (Contact-first + optional name + location intelligence)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -112,19 +112,39 @@ if (/@(gmail|googlemail|yahoo|outlook|hotmail|live|msn|icloud|me|proton|protonma
   ALERT_FROM = "Holo Card <onboarding@resend.dev>";
 }
 
+const SOURCE_LABELS = {
+  gps: "GPS (exact)",
+  "consented-history": "Historical",
+  "ip-approx": "IP Approximate",
+  processing: "Processing",
+  pending: "Pending",
+  unavailable: "Unavailable",
+};
+
+function visitSource(visit) {
+  return visit.locationSource ||
+    (visit.location ? "gps" :
+     visit.locationHistoryUsed ? "consented-history" :
+     visit.locationApprox ? "ip-approx" : "unavailable");
+}
+
 async function emailVisit(visit) {
   if (!RESEND_API_KEY || !ALERT_EMAIL) return;
   const a = visit.analysis && visit.analysis.score != null ? visit.analysis : null;
+  const source = visitSource(visit);
+  const sourceLabel = SOURCE_LABELS[source] || source;
   const locLine = visit.location
-    ? `<a href="https://www.google.com/maps?q=${visit.location.lat},${visit.location.lon}">Open in Google Maps</a> (exact GPS)`
+    ? `<a href="https://www.google.com/maps?q=${visit.location.lat},${visit.location.lon}">Open in Google Maps</a> (GPS exact)`
     : visit.locationHistoryUsed
-      ? `Previously consented location (historical): ${visit.locationHistoryUsed.observedAt}`
+      ? `Historical - observed ${visit.locationHistoryUsed.observedAt} (${visit.locationHistoryUsed.ageHours}h old), not live GPS`
       : visit.locationApprox
-        ? `~${visit.locationApprox.city || "area"} (approx, from IP)`
-        : (visit.geoError ? `Not shared (${visit.geoError})` : "Not shared");
+        ? `~${visit.locationApprox.city || "area"} (approximate, from IP)`
+        : "Unavailable";
+  const escName = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const html = `<h3>New card visit - ${visit.clientId}</h3>
     <p><b>Time:</b> ${visit.time}</p>
-    <p><b>Name:</b> ${visit.visitorName || "-"}<br><b>Phone:</b> ${visit.visitorPhone || "-"}</p>
+    ${visit.visitorName ? `<p><b>Visitor name:</b> ${escName(visit.visitorName)}</p>` : ""}
+    <p><b>Location source:</b> ${sourceLabel}</p>
     <p><b>Location:</b> ${locLine}</p>
     ${a ? `<p><b>Score:</b> ${a.score}/100 (${a.verdict})<br>
       <b>Landmark:</b> ${a.landmark ? a.landmark.name + " (" + a.landmark.distance + " m)" : "-"}<br>
@@ -134,37 +154,22 @@ async function emailVisit(visit) {
     const r = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: { Authorization: "Bearer " + RESEND_API_KEY, "Content-Type": "application/json" },
-      body: JSON.stringify({ from: ALERT_FROM, to: [ALERT_EMAIL], subject: `New visit: ${visit.clientId}${visit.visitorName ? " - " + visit.visitorName : ""}`, html }),
+      body: JSON.stringify({ from: ALERT_FROM, to: [ALERT_EMAIL], subject: `New visit: ${visit.clientId} (${sourceLabel})`, html }),
     });
     if (!r.ok) console.error("email failed: HTTP " + r.status, (await r.text()).slice(0, 200));
   } catch (e) { console.error("email failed:", e.message); }
 }
 
-// After the score is ready we wait a short grace window for the visitor to
-// type their name/phone, so the single email we send includes them. If details
-// are already present we send at once; if none arrive within the window we send
-// what we have. Timers are kept outside the visit object (not persisted).
-const EMAIL_GRACE_MS = Number(process.env.EMAIL_GRACE_SECONDS || 45) * 1000;
-const emailTimers = new Map();
-
-function fireEmail(visit) {
-  if (visit.emailed) return;
-  const t = emailTimers.get(visit.id);
-  if (t) { clearTimeout(t); emailTimers.delete(visit.id); }
-  visit.emailed = true;
-  emailVisit(visit);
-}
-
-// Email once per visit, with the most complete data.
+// Contact-first: there is no visitor form, so the email is sent once as soon as
+// the area analysis reaches a terminal state (score ready or failed). No grace
+// window, no waiting for a form submission, and never a duplicate.
 function maybeEmail(visit) {
   if (visit.emailed) return;
-  if (visit.analysis && visit.analysis.status === "processing") return; // wait for score
-  const worth = visit.visitorName || visit.visitorPhone || (visit.analysis && visit.analysis.score != null);
-  if (!worth) return;
-  // Have name/phone already -> send now. Otherwise wait the grace window for them.
-  if (visit.visitorName || visit.visitorPhone) { fireEmail(visit); return; }
-  if (emailTimers.has(visit.id)) return; // already waiting
-  emailTimers.set(visit.id, setTimeout(() => fireEmail(visit), EMAIL_GRACE_MS));
+  const a = visit.analysis;
+  if (!a) return;                         // nothing to report yet (or unavailable)
+  if (a.status === "processing") return;  // analysis still running
+  visit.emailed = true;
+  emailVisit(visit);
 }
 
 // ===== 1. Clients: each gets link /c/<id> =====
@@ -702,101 +707,152 @@ app.delete("/api/location/history", async (req, res) => {
   }
 });
 
-// Respond instantly; analysis runs in background
+// Contact-first visit endpoint. No visitor name/phone are accepted or stored.
+// Location is recorded with an explicit `locationSource`, and GPS is never
+// overwritten by historical or IP coordinates.
 app.post("/api/visit", async (req, res) => {
-  const { visitId, lat, lon, accuracy, visitorName, visitorPhone, geoError } = req.body || {};
+  const { visitId, lat, lon, accuracy, geoError, visitorName } = req.body || {};
   const clientId = normId((req.body || {}).clientId);
   if (!clients[clientId]) return res.status(400).json({ error: "bad client" });
-  const hasLoc = typeof lat === "number" && typeof lon === "number";
 
-  // Upsert by visitId: the auto location-capture and the optional name/phone
-  // from the same page open update ONE row instead of creating duplicates.
+  const hasLoc =
+    typeof lat === "number" && typeof lon === "number" &&
+    Number.isFinite(lat) && Number.isFinite(lon) &&
+    lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+
+  // Upsert by visitId so one page open is a single row.
   let visit = visitId ? visits.find(v => v.id === visitId) : null;
   if (!visit) {
     visit = {
-      id: visitId || (Date.now().toString(36) + Math.random().toString(36).slice(2, 6)),
-      time: new Date().toISOString(), clientId,
-      visitorName: null, visitorPhone: null, location: null, geoError: null, analysis: null,
+      id: visitId || (Date.now().toString(36) + Math.random().toString(36).slice(2, 8)),
+      time: new Date().toISOString(),
+      clientId,
+      location: null,
+      locationApprox: null,
+      locationHistoryUsed: null,
+      locationSource: "pending",
+      geoError: null,
+      analysis: null,
     };
     visits.push(visit);
   }
-  const gotDetails = (visitorName && !visit.visitorName) || (visitorPhone && !visit.visitorPhone);
-  if (visitorName) visit.visitorName = visitorName;
-  if (visitorPhone) visit.visitorPhone = visitorPhone;
 
-  const justGotLoc = hasLoc && !visit.location; // first time location arrives for this visit
-  if (justGotLoc) {
+  // Optional, voluntary visitor name. String only, trimmed, max 80 chars.
+  // Never overwrite an existing name with an empty value. Phone is never accepted.
+  if (typeof visitorName === "string") {
+    const n = visitorName.trim().slice(0, 80);
+    if (n) visit.visitorName = n;
+  }
+
+  const justGotGps = hasLoc && !visit.location;
+
+  if (justGotGps) {
     visit.location = { lat, lon, accuracy: accuracy || null };
+    visit.locationSource = "gps";
     visit.geoError = null;
     visit.analysis = { status: "processing" };
-  } else if (!visit.location && geoError && !visit.geoError) {
-    visit.geoError = geoError;
-  }
 
-  // A previous location can be used only if this browser has active
-  // location-history consent. Never treat it as current GPS.
-  let historyFallback = null;
-  if (!visit.location && !visit.locationApprox && geoError) {
-    try {
-      historyFallback = await getLastConsentedLocation(req.visitorHash);
-    } catch (e) {
-      console.error("Location history lookup failed:", e.message);
-    }
-  }
+    persist(visit);
+    res.json({ ok: true, locationSource: "gps" });
 
-  persist(visit);
-  res.json({ ok: true, locationFallback: historyFallback ? "consented-history" : null });
-
-  if (justGotLoc) {
-    // Store precise coordinates only when the visitor opted in.
+    // Store precise coordinates only when this browser has active history consent.
     saveConsentedLocation(req.visitorHash, clientId, { lat, lon, accuracy })
       .catch(e => console.error("Location history save failed:", e.message));
 
     analyseArea(lat, lon)
-      .then(a => { visit.analysis = a; persist(visit); maybeEmail(visit); })
-      .catch(e => { visit.analysis = { error: e.message }; persist(visit); maybeEmail(visit); });
-  } else if (!visit.location && !visit.locationApprox && geoError) {
-    visit.analysis = { status: "processing" };
-    persist(visit);
-
-    if (historyFallback) {
-      const ageHours = Math.max(0, (Date.now() - new Date(historyFallback.observedAt).getTime()) / 3600000);
-      visit.locationHistoryUsed = {
-        observedAt: historyFallback.observedAt,
-        ageHours: Math.round(ageHours * 10) / 10,
-      };
-      analyseArea(historyFallback.lat, historyFallback.lon)
-        .then(a => {
-          visit.analysis = {
-            ...a, historical: true, source: "consented-history",
-            historicalObservedAt: historyFallback.observedAt,
-            historyAgeHours: Math.round(ageHours * 10) / 10,
-          };
-          persist(visit); maybeEmail(visit);
-        })
-        .catch(e => {
-          visit.analysis = { error: e.message, historical: true, source: "consented-history" };
-          persist(visit); maybeEmail(visit);
-        });
-    } else {
-      // No previously consented location: retain the existing IP fallback.
-      const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
-      ipLocate(ip).then(approx => {
-        if (visit.location) return;
-        if (approx) {
-          visit.locationApprox = approx;
-          analyseArea(approx.lat, approx.lon)
-            .then(a => { visit.analysis = { ...a, approximate: true, city: approx.city, source: "ip-approx" }; persist(visit); maybeEmail(visit); })
-            .catch(() => { visit.analysis = null; persist(visit); maybeEmail(visit); });
-        } else {
-          visit.analysis = null; persist(visit); maybeEmail(visit);
-        }
-      }).catch(() => { visit.analysis = null; persist(visit); maybeEmail(visit); });
-    }
+      .then(result => { visit.analysis = result; persist(visit); maybeEmail(visit); })
+      .catch(error => {
+        visit.analysis = { status: "failed", error: error.message, failedAt: new Date().toISOString() };
+        persist(visit); maybeEmail(visit);
+      });
+    return;
   }
 
-  // a name/phone-only lead is still worth an email (maybeEmail waits if analysis is pending)
-  if (gotDetails) maybeEmail(visit);
+  // Existing GPS must not be replaced by historical or approximate coordinates.
+  if (visit.location) {
+    persist(visit);
+    return res.json({ ok: true, locationSource: "gps" });
+  }
+
+  // No GPS and no error yet (e.g. the initial visit ping): just record the open.
+  if (!geoError) {
+    persist(visit);
+    return res.json({ ok: true, locationSource: visit.locationSource || "pending" });
+  }
+
+  visit.geoError = String(geoError).slice(0, 250);
+
+  // Historical fallback only with active, in-window consent for THIS browser.
+  let historyFallback = null;
+  try {
+    historyFallback = await getLastConsentedLocation(req.visitorHash);
+  } catch (error) {
+    console.error("Location history lookup failed:", error.message);
+  }
+
+  if (historyFallback) {
+    const observedAt = historyFallback.observedAt;
+    const ageHours = Math.max(0, (Date.now() - new Date(observedAt).getTime()) / 3600000);
+
+    visit.locationSource = "consented-history";
+    visit.locationHistoryUsed = { observedAt, ageHours: Math.round(ageHours * 10) / 10 };
+    visit.analysis = { status: "processing" };
+
+    persist(visit);
+    res.json({ ok: true, locationFallback: "consented-history", locationSource: "consented-history" });
+
+    analyseArea(historyFallback.lat, historyFallback.lon)
+      .then(result => {
+        visit.analysis = {
+          ...result, historical: true, source: "consented-history",
+          historicalObservedAt: observedAt, historyAgeHours: Math.round(ageHours * 10) / 10,
+        };
+        persist(visit); maybeEmail(visit);
+      })
+      .catch(error => {
+        visit.analysis = {
+          status: "failed", error: error.message, historical: true,
+          source: "consented-history", failedAt: new Date().toISOString(),
+        };
+        persist(visit); maybeEmail(visit);
+      });
+    return;
+  }
+
+  // No eligible history: approximate from IP.
+  visit.locationSource = "processing";
+  visit.analysis = { status: "processing" };
+  persist(visit);
+  res.json({ ok: true, locationFallback: "ip-approx-pending", locationSource: "processing" });
+
+  const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
+  ipLocate(ip)
+    .then(approx => {
+      if (visit.location) return; // GPS arrived meanwhile - don't overwrite
+      if (!approx) {
+        visit.locationSource = "unavailable";
+        visit.analysis = null;
+        persist(visit);
+        return;
+      }
+      visit.locationApprox = approx;
+      visit.locationSource = "ip-approx";
+      return analyseArea(approx.lat, approx.lon)
+        .then(result => {
+          visit.analysis = { ...result, approximate: true, city: approx.city, source: "ip-approx" };
+          persist(visit); maybeEmail(visit);
+        })
+        .catch(error => {
+          visit.analysis = { status: "failed", error: error.message, source: "ip-approx", failedAt: new Date().toISOString() };
+          persist(visit); maybeEmail(visit);
+        });
+    })
+    .catch(error => {
+      console.error("IP location fallback failed:", error.message);
+      visit.locationSource = "unavailable";
+      visit.analysis = null;
+      persist(visit);
+    });
 });
 
 app.get("/health", (_, res) => res.send("ok"));
@@ -845,23 +901,26 @@ app.get("/admin", (req, res) => {
     } else {
       loc = v.geoError ? `Not shared<br><small>${esc(v.geoError)}</small>` : "Not shared";
     }
-    // Data basis column: how this row's location was obtained
-    let basis;
-    if (v.location) basis = "GPS (exact)";
-    else if (v.locationHistoryUsed) basis = `<b>Historical</b><br><small>${v.locationHistoryUsed.ageHours}h old</small>`;
-    else if (v.locationApprox) basis = "IP approx";
-    else basis = "—";
+    // Basis column from the explicit location source
+    const source = visitSource(v);
+    const basis = source === "consented-history"
+      ? `<b>Historical</b><br><small>${(v.locationHistoryUsed && v.locationHistoryUsed.ageHours) ?? "-"}h old</small>`
+      : esc(SOURCE_LABELS[source] || source);
 
     const a = v.analysis;
     let score = "-", lm = "-", hosp = "-", bus = "-";
-    if (a && a.status === "processing") score = "Processing... refresh";
-    else if (a && a.error) score = "Error: " + esc(a.error);
+    if (a && a.status === "processing") score = "Processing…";
+    else if (a && (a.status === "failed" || a.error)) score = "Failed: " + esc(a.error || "analysis error");
     else if (a) {
       score = `<b>${a.score}/100</b><br>${esc(a.verdict)}${a.source ? `<br><small>src: ${esc(a.source)} (${a.placeCount || 0} places)</small>` : ""}`;
       lm = fmt(a.landmark); hosp = fmt(a.nearestHospital); bus = fmt(a.nearestBusStop);
     }
+    // Visitor: voluntarily entered name, else "Anonymous visitor". Legacy phone kept readable.
+    const visitorCell = v.visitorName
+      ? esc(v.visitorName) + (v.visitorPhone ? `<br><small>${esc(v.visitorPhone)}</small>` : "")
+      : "<small>Anonymous visitor</small>";
     return `<tr><td>${esc(v.time.replace("T", " ").slice(0, 19))}</td><td>${esc(v.clientId)}</td>
-      <td>${esc(v.visitorName || "-")}<br>${esc(v.visitorPhone || "")}</td><td>${loc}</td><td>${basis}</td>
+      <td>${visitorCell}</td><td>${loc}</td><td>${basis}</td>
       <td>${lm}</td><td>${hosp}</td><td>${bus}</td><td>${score}</td></tr>`;
   }).join("");
   res.send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="15"><title>Visits</title>

@@ -2,181 +2,273 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0b1020">
 <!--OG-->
 <style>
-  body{margin:0;min-height:100vh;background:#0b1020;color:#eef2ff;font-family:system-ui,sans-serif;
-       display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box}
-  .wrap{width:100%;max-width:380px}
-  .cardimg{width:100%;border-radius:14px;display:block;margin-bottom:16px;box-shadow:0 10px 40px rgba(0,0,0,.5)}
-  .card{position:relative;border-radius:18px;padding:24px;overflow:hidden;
-        background:linear-gradient(135deg,#1b2340,#11162b);border:1px solid #2c3766;box-shadow:0 10px 40px rgba(0,0,0,.5)}
-  .card::before{content:"";position:absolute;inset:-50%;
-        background:conic-gradient(#ff00cc33,#00e5ff33,#7cff0033,#ffd50033,#ff00cc33);
-        animation:spin 8s linear infinite;filter:blur(30px)}
+  *{box-sizing:border-box}
+  body{
+    margin:0;min-height:100vh;padding:20px;
+    display:flex;align-items:center;justify-content:center;
+    background:#0b1020;color:#eef2ff;
+    font-family:system-ui,-apple-system,sans-serif
+  }
+  .wrap{width:100%;max-width:390px}
+  .cardimg{width:100%;border-radius:16px;display:block;margin-bottom:16px;box-shadow:0 12px 40px #0007}
+  .card{
+    position:relative;overflow:hidden;padding:26px;
+    border:1px solid #34436c;border-radius:20px;
+    background:linear-gradient(135deg,#1b2340,#11162b);
+    box-shadow:0 15px 45px #0008
+  }
+  .card:before{
+    content:"";position:absolute;inset:-50%;
+    background:conic-gradient(#00e5ff33,#a855f733,#00e5ff33);
+    filter:blur(35px);animation:spin 10s linear infinite
+  }
   .card>*{position:relative}
   @keyframes spin{to{transform:rotate(360deg)}}
-  h1{margin:0 0 4px;font-size:24px}.tag{color:#9aa4c7;margin-bottom:18px}
-  .row{margin:6px 0}.row a{color:#7dd3fc;text-decoration:none}
-  .box{margin-top:16px;background:#151b35;border:1px solid #2c3766;border-radius:14px;padding:16px}
-  input{width:100%;box-sizing:border-box;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #2c3766;
-        background:#0f1430;color:#eef2ff;font-size:15px}
-  button{width:100%;padding:13px;margin-top:8px;border:0;border-radius:10px;font-size:16px;font-weight:600;
-        background:linear-gradient(90deg,#00e5ff,#a855f7);color:#0b1020}
-  button:disabled{opacity:.6}
-  .note{font-size:12px;color:#9aa4c7;margin-top:8px}.result{margin-top:12px;font-size:15px}
+  h1{margin:0 0 5px;font-size:26px}
+  .tag{color:#aab5d0;margin-bottom:20px}
+  .person{font-weight:600;margin-bottom:15px}
+  .contact{margin:12px 0}
+  .contact a{color:#7dd3fc;text-decoration:none;overflow-wrap:anywhere}
+  .nameinput{
+    width:100%;margin:14px 0 4px;padding:10px 12px;border-radius:9px;
+    border:1px solid #2c3766;background:#0f1430;color:#eef2ff;font-size:14px
+  }
+  .namehint{font-size:11px;color:#8792b0;margin-bottom:4px}
+  .divider{height:1px;background:#34415b;margin:20px 0}
+  .location{
+    margin-top:16px;padding:14px;border-radius:13px;
+    background:#151b35;border:1px solid #2c3766
+  }
+  .status{font-size:13px;color:#aab5d0;line-height:1.5}
+  .consent{
+    display:flex;align-items:flex-start;gap:8px;
+    margin-top:13px;color:#aab5d0;font-size:12px
+  }
+  .consent input{margin-top:2px}
+  button{
+    width:100%;padding:12px;margin-top:12px;
+    border:0;border-radius:9px;
+    background:linear-gradient(90deg,#00e5ff,#a855f7);
+    color:#0b1020;font-size:14px;font-weight:700
+  }
+  button[hidden]{display:none}
+  .foot{font-size:11px;color:#8792b0;margin-top:12px;line-height:1.5}
 </style>
 </head>
 <body>
 <div class="wrap">
   <!--IMG-->
-  <div class="card">
-    <h1 id="name">&nbsp;</h1><div class="tag" id="tagline"></div>
-    <div class="row">📞 <a id="phone"></a></div>
-    <div class="row">✉️ <a id="email"></a></div>
-    <div class="row">🌐 <a id="website" target="_blank"></a></div>
-  </div>
-  <div class="box">
-    <b>See offers near you</b>
-    <div class="result" id="result">Finding offers near you…</div>
+  <main class="card">
+    <h1 id="name">Loading...</h1>
+    <div class="tag" id="tagline"></div>
+    <div class="person" id="person"></div>
 
-    <label style="display:flex;align-items:center;gap:7px;margin:10px 0;font-size:13px;color:#9aa4c7">
-      <input type="checkbox" id="rememberLocation" style="width:auto;margin:0">
-      Remember me for faster service next time
+    <div class="contact">📞 <a id="phone"></a></div>
+    <div class="contact">✉️ <a id="email"></a></div>
+    <div class="contact">🌐 <a id="website" target="_blank" rel="noopener noreferrer"></a></div>
+
+    <input id="vname" class="nameinput" type="text" maxlength="80"
+      placeholder="Your name (optional)" autocomplete="name">
+    <div class="namehint">Optional — just so we know who reached out. Never required.</div>
+
+    <div class="divider"></div>
+
+    <strong>Connect directly</strong>
+    <div class="status" style="margin-top:7px">
+      Contact us directly. No registration or visitor form is required.
+    </div>
+  </main>
+
+  <section class="location">
+    <strong>Nearby location intelligence</strong>
+    <div id="locationStatus" class="status" style="margin-top:7px">
+      Checking location permission...
+    </div>
+
+    <label class="consent">
+      <input type="checkbox" id="rememberLocation">
+      <span>
+        Remember a location I share on this browser, so it can be reused
+        if I deny location access next time.
+      </span>
     </label>
-    <div id="historyStatus" class="note" style="display:none"></div>
 
-    <input id="vname" placeholder="Your name (optional)">
-    <input id="vphone" placeholder="Your phone (optional)" inputmode="tel">
-    <button id="go">Share my location</button>
-    <div class="note">We use your current location once to show offers for your area. We do not track you.</div>
-  </div>
+    <button id="retryLocation" type="button" hidden>
+      Enable location
+    </button>
+
+    <div class="foot">
+      Location is used only for this card's nearby-area feature.
+      Saved location history requires your explicit consent.
+      Historical locations are never presented as live GPS.
+    </div>
+  </section>
 </div>
+
 <script>
   const $ = id => document.getElementById(id);
   const clientId = location.pathname.split("/").filter(Boolean).pop().toLowerCase();
-  fetch("/api/client/" + clientId).then(r => r.json()).then(c => {
-    $("name").textContent = c.name; $("tagline").textContent = c.tagline;
-    $("phone").textContent = c.phone; $("phone").href = "tel:" + c.phone;
-    $("email").textContent = c.email; $("email").href = "mailto:" + c.email;
-    $("website").textContent = c.website; $("website").href = c.website;
-  }).catch(() => {});
 
-  // one id per page open, so the auto-capture and the optional name/phone
-  // update the SAME visit instead of creating duplicate rows
   const visitId = (self.crypto && crypto.randomUUID)
     ? crypto.randomUUID()
     : Date.now().toString(36) + Math.random().toString(36).slice(2);
-  let captured = null;   // holds coords once we have them
 
-  // ===== Phase 2: location-history consent controls =====
-  function showStatus(msg) {
-    const el = $("historyStatus");
-    if (!msg) { el.style.display = "none"; return; }
-    el.textContent = msg; el.style.display = "block";
+  let consentEnabled = false;
+  let locationAttempted = false;
+
+  function setStatus(message) {
+    $("locationStatus").textContent = message;
   }
 
-  async function loadHistoryConsent() {
+  async function loadClient() {
+    const response = await fetch("/api/client/" + encodeURIComponent(clientId));
+    if (!response.ok) throw new Error("Card not found");
+
+    const c = await response.json();
+
+    $("name").textContent = c.name || "";
+    $("tagline").textContent = c.tagline || "";
+    $("person").textContent = [c.person, c.role].filter(Boolean).join(" · ");
+
+    $("phone").textContent = c.phone || "";
+    $("phone").href = c.phone ? "tel:" + c.phone.replace(/[^\d+]/g, "") : "#";
+
+    $("email").textContent = c.email || "";
+    $("email").href = c.email ? "mailto:" + c.email : "#";
+
+    $("website").textContent = c.website || "";
+    $("website").href = c.website || "#";
+  }
+
+  async function loadConsent() {
     try {
       const r = await fetch("/api/location/consent");
+      if (!r.ok) throw new Error("Consent lookup failed");
       const data = await r.json();
-      $("rememberLocation").checked = !!data.enabled;   // reflect state, no clutter
-    } catch (e) { /* leave unchecked */ }
+      consentEnabled = !!data.enabled;
+      $("rememberLocation").checked = consentEnabled;
+    } catch (e) {
+      consentEnabled = false;
+      $("rememberLocation").checked = false;
+    }
   }
 
   $("rememberLocation").addEventListener("change", async () => {
-    const enabled = $("rememberLocation").checked;
+    const requested = $("rememberLocation").checked;
     try {
       const r = await fetch("/api/location/consent", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled })
+        method: "POST",
+        headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({enabled: requested})
       });
-      if (!r.ok) throw new Error("Consent update failed");
-      showStatus(""); // keep it clean on success
+      if (!r.ok) throw new Error("Could not update consent");
+      consentEnabled = requested;
     } catch (e) {
-      $("rememberLocation").checked = !enabled;
-      showStatus("Couldn't update that. Please try again.");
+      $("rememberLocation").checked = consentEnabled;
+      setStatus("Could not update your preference. Please retry.");
     }
   });
 
-  // The visitor opts out by un-ticking the box above (POSTs enabled:false, which
-  // the server treats as revoke). The DELETE /api/location/history endpoint
-  // remains available server-side for data-deletion requests.
-
-  function send(extra, msg) {
-    const body = JSON.stringify({ visitId, clientId, visitorName: $("vname").value, visitorPhone: $("vphone").value, ...extra });
-    fetch("/api/visit", { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: true }).catch(() => {});
-    if (msg != null) $("result").textContent = msg;
-  }
-
-  function getLoc(opts) {
-    return new Promise((resolve, reject) =>
-      navigator.geolocation.getCurrentPosition(
-        p => resolve({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: Math.round(p.coords.accuracy) }),
-        reject, opts));
-  }
-
-  // manual = the visitor tapped the button (a real user gesture). Only a manual
-  // attempt records a failure, so the silent on-load probe can never write a
-  // false "denied" before the visitor has even tapped.
-  async function askLocation(manual) {
-    $("go").disabled = true;
-    if (manual) $("result").textContent = "Finding offers near you…";
-    if (!navigator.geolocation) {
-      if (manual) { send({ geoError: "browser has no geolocation" }, "Thank you!"); }
-      $("go").disabled = false; return;
-    }
-    try {
-      let loc;
-      try {
-        // 1st try: fast network location (works indoors, a few seconds)
-        loc = await getLoc({ enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 });
-      } catch (e1) {
-        if (e1.code === 1) throw e1;            // permission denied -> do not retry
-        loc = await getLoc({ enableHighAccuracy: true, timeout: 25000, maximumAge: 0 }); // 2nd try: GPS
+  // Optional visitor name: debounced save, never required, never blocks contact,
+  // never overwrites an existing name with an empty value. Independent of location.
+  let nameTimer = null, lastSavedName = "";
+  $("vname").addEventListener("input", () => {
+    clearTimeout(nameTimer);
+    nameTimer = setTimeout(() => {
+      const name = $("vname").value.trim().slice(0, 80);
+      if (name && name !== lastSavedName) {
+        lastSavedName = name;
+        sendVisit({ visitorName: name }).catch(() => {});
       }
-      captured = loc;
-      send(loc, "Got your location ✓  Add your name & phone (optional), then tap Save.");
-      // keep the button active so name/phone can still be submitted
-      $("go").textContent = "Save my details"; $("go").disabled = false;
-    } catch (e) {
-      $("go").disabled = false; $("go").textContent = "Share my location";
-      if (!manual) {
-        // silent probe failed (e.g. mobile needs a tap) - say nothing, record nothing
-        $("result").textContent = "Tap “Share my location” to see offers near you.";
+    }, 600);
+  });
+
+  async function sendVisit(extra = {}) {
+    const response = await fetch("/api/visit", {
+      method: "POST",
+      headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({ visitId, clientId, ...extra }),
+      keepalive: true
+    });
+    if (!response.ok) throw new Error("Visit request failed");
+    return response.json();
+  }
+
+  function getLocation() {
+    return new Promise((resolve, reject) => {
+      if (!navigator.geolocation) {
+        reject({code: 0, message: "Geolocation unavailable"});
         return;
       }
-      const why = { 1: "permission denied", 2: "position unavailable", 3: "timed out" };
-      send({ geoError: (why[e.code] || "error") + (e.message ? " - " + e.message : "") }, null);
-      $("result").textContent = e.code === 1
-        ? "Location is blocked for this page. Tap the lock icon in your browser, allow Location for this site, then tap the button again."
-        : "Couldn't read your location. Please turn on Location/GPS on your phone, then tap the button again.";
+      navigator.geolocation.getCurrentPosition(
+        position => resolve({
+          lat: position.coords.latitude,
+          lon: position.coords.longitude,
+          accuracy: Math.round(position.coords.accuracy)
+        }),
+        reject,
+        { enableHighAccuracy: false, timeout: 12000, maximumAge: 300000 }
+      );
+    });
+  }
+
+  async function requestLocation() {
+    if (locationAttempted) return;
+    locationAttempted = true;
+
+    $("retryLocation").hidden = true;
+    setStatus("Checking your location...");
+
+    try {
+      const location = await getLocation();
+      await sendVisit(location);
+      setStatus("Location received. Thank you.");
+    } catch (error) {
+      const messages = { 1: "permission denied", 2: "position unavailable", 3: "timed out" };
+      const reason = messages[error.code] || "location unavailable";
+
+      try {
+        const result = await sendVisit({ geoError: reason });
+        if (result.locationFallback === "consented-history") {
+          setStatus("Using your previously consented location. This is historical, not live GPS.");
+        } else {
+          setStatus("Live location unavailable. Approximate location may be used if available.");
+        }
+      } catch (_) {
+        setStatus("Location could not be checked.");
+      }
+
+      if (error.code === 1 || error.code === 0) {
+        $("retryLocation").hidden = false; // offer a manual retry (some browsers need a tap)
+      }
     }
   }
 
-  // Button: if we already have the location, just save name/phone; else ask (as a real tap).
-  $("go").onclick = () => {
-    if (captured) { send(captured, "Thank you! Saved."); $("go").disabled = true; $("go").textContent = "Saved ✓"; }
-    else askLocation(true);
-  };
+  $("retryLocation").addEventListener("click", () => {
+    locationAttempted = false;
+    requestLocation();
+  });
 
-  // On open: log the visit right away. Only auto-capture location if it is
-  // ALREADY granted. If it's undecided, wait for the tap - that keeps it to a
-  // single request so a one-time "Allow this time" works (two competing
-  // requests broke it before).
   async function onOpen() {
-    await loadHistoryConsent();
-    send({}, null);        // records the page open as a visit (location fills in later)
-    let state = null;
-    if (navigator.permissions && navigator.permissions.query) {
-      try { state = (await navigator.permissions.query({ name: "geolocation" })).state; } catch (_) {}
-    }
-    if (state === "granted") {
-      askLocation(false);  // already allowed -> capture silently now
-    } else {
-      $("result").textContent = "Tap “Share my location” to see offers near you.";
+    try {
+      await loadClient();
+      await loadConsent();
+
+      // Establish the visit and browser cookie before location processing.
+      await sendVisit();
+
+      // Attempt on landing. Browser policy may require a user gesture;
+      // the retry button remains available as a fallback.
+      await requestLocation();
+    } catch (e) {
+      setStatus("Card loaded, but location service is temporarily unavailable.");
     }
   }
+
   window.addEventListener("load", onOpen);
 </script>
 </body>
