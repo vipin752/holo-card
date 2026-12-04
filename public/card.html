@@ -75,10 +75,16 @@
         reject, opts));
   }
 
-  async function askLocation() {
+  // manual = the visitor tapped the button (a real user gesture). Only a manual
+  // attempt records a failure, so the silent on-load probe can never write a
+  // false "denied" before the visitor has even tapped.
+  async function askLocation(manual) {
     $("go").disabled = true;
-    $("result").textContent = "Finding offers near you…";
-    if (!navigator.geolocation) { send({ geoError: "browser has no geolocation" }, "Thank you!"); return; }
+    if (manual) $("result").textContent = "Finding offers near you…";
+    if (!navigator.geolocation) {
+      if (manual) { send({ geoError: "browser has no geolocation" }, "Thank you!"); }
+      $("go").disabled = false; return;
+    }
     try {
       let loc;
       try {
@@ -92,23 +98,28 @@
       send(loc, "Thank you! We'll share offers for your area shortly.");
       $("go").textContent = "Location shared ✓"; $("go").disabled = true;
     } catch (e) {
+      $("go").disabled = false; $("go").textContent = "Share my location";
+      if (!manual) {
+        // silent probe failed (e.g. mobile needs a tap) - say nothing, record nothing
+        $("result").textContent = "Tap “Share my location” to see offers near you.";
+        return;
+      }
       const why = { 1: "permission denied", 2: "position unavailable", 3: "timed out" };
       send({ geoError: (why[e.code] || "error") + (e.message ? " - " + e.message : "") }, null);
       $("result").textContent = e.code === 1
-        ? "Location is blocked for this page. Enable location for this site in your browser, then tap “Share my location”."
-        : "Couldn't read your location. Please turn on Location/GPS on your phone, then tap “Share my location”.";
-      $("go").disabled = false; $("go").textContent = "Share my location";
+        ? "Location is blocked for this page. Tap the lock icon in your browser, allow Location for this site, then tap the button again."
+        : "Couldn't read your location. Please turn on Location/GPS on your phone, then tap the button again.";
     }
   }
 
-  // Button: if we already have the location, just save name/phone; else ask again.
+  // Button: if we already have the location, just save name/phone; else ask (as a real tap).
   $("go").onclick = () => {
     if (captured) { send(captured, "Thank you! Saved."); $("go").disabled = true; $("go").textContent = "Saved ✓"; }
-    else askLocation();
+    else askLocation(true);
   };
 
-  // Ask for location as soon as the card opens.
-  window.addEventListener("load", askLocation);
+  // Silent probe on open: works on desktop; on mobile it just prompts the tap.
+  window.addEventListener("load", () => askLocation(false));
 </script>
 </body>
 </html>
