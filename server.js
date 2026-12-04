@@ -13,7 +13,7 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v2.13";
+const VERSION = "Holo Card v2.14";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -62,6 +62,9 @@ async function emailVisit(visit) {
 // Email once per visit, when it has something worth sending (a lead or a score).
 function maybeEmail(visit) {
   if (visit.emailed) return;
+  // Wait: if area analysis is still running, don't send half data now.
+  // The analysis callback calls maybeEmail again once the score is ready.
+  if (visit.analysis && visit.analysis.status === "processing") return;
   const worth = visit.visitorName || visit.visitorPhone || (visit.analysis && visit.analysis.score != null);
   if (!worth) return;
   visit.emailed = true;
@@ -374,18 +377,23 @@ app.post("/api/visit", (req, res) => {
       .catch(e => { visit.analysis = { error: e.message }; persist(visit); maybeEmail(visit); });
   } else if (!visit.location && !visit.locationApprox && geoError) {
     // GPS denied/unavailable -> approximate, city-level fallback from IP (clearly marked)
+    visit.analysis = { status: "processing" }; // mark pending so the email waits for it
+    persist(visit);
     const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
     ipLocate(ip).then(approx => {
-      if (!approx || visit.location) return;
-      visit.locationApprox = approx;
-      persist(visit);
-      analyseArea(approx.lat, approx.lon)
-        .then(a => { visit.analysis = { ...a, approximate: true, city: approx.city }; persist(visit); maybeEmail(visit); })
-        .catch(() => {});
-    });
+      if (visit.location) return;
+      if (approx) {
+        visit.locationApprox = approx;
+        analyseArea(approx.lat, approx.lon)
+          .then(a => { visit.analysis = { ...a, approximate: true, city: approx.city }; persist(visit); maybeEmail(visit); })
+          .catch(() => { visit.analysis = null; persist(visit); maybeEmail(visit); });
+      } else {
+        visit.analysis = null; persist(visit); maybeEmail(visit); // no approx available
+      }
+    }).catch(() => { visit.analysis = null; persist(visit); maybeEmail(visit); });
   }
 
-  // a name/phone-only lead (no location) is still worth an email
+  // a name/phone-only lead is still worth an email (maybeEmail waits if analysis is pending)
   if (gotDetails) maybeEmail(visit);
 });
 
