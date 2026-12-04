@@ -92,7 +92,7 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v3.1 (Phase 2 + Geoapify)";
+const VERSION = "Holo Card v3.2 (Phase 2 + Geoapify + diagnostics)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -455,60 +455,75 @@ async function fetchPlacesGeoapify(lat, lon, radius) {
     const data = await r.json();
     return (data.features || []).map(f => {
       const p = f.properties || {};
+      const coords = (f.geometry && f.geometry.coordinates) || [];
+      const plon = typeof p.lon === "number" ? p.lon : coords[0];
+      const plat = typeof p.lat === "number" ? p.lat : coords[1];
       const d = typeof p.distance === "number"
         ? p.distance
-        : distM(lat, lon, p.lat, p.lon);
+        : (plat != null && plon != null ? distM(lat, lon, plat, plon) : NaN);
       return { type: geoapifyType(p.categories), name: p.name || null, distance: Math.round(d) };
     }).filter(x => Number.isFinite(x.distance));
   } finally { clearTimeout(timer); }
 }
 
-// Get area places from the best available source.
+// Get area places from the best available source. Returns { places, source }.
 async function getAreaPlaces(lat, lon, radius) {
   if (GEOAPIFY_API_KEY) {
     try {
       const p = await fetchPlacesGeoapify(lat, lon, radius);
-      if (p.length) return p;
+      if (p.length) return { places: p, source: "geoapify" };
+      console.warn("Geoapify returned 0 places; trying Overpass");
     } catch (e) {
       console.error("Geoapify failed, falling back to Overpass:", e.message);
     }
   }
-  return overpassToPlaces(lat, lon, await fetchPlaces(lat, lon, radius));
+  const el = await fetchPlaces(lat, lon, radius);
+  return { places: overpassToPlaces(lat, lon, el), source: "overpass" };
 }
 
-// Cache results by ~100 m grid for 15 min, so repeated nearby lookups
-// (e.g. testing the same spot) reuse one map request instead of causing 429s.
+// Cache results by ~100 m grid for 15 min; coalesce concurrent identical lookups.
 const areaCache = new Map();
+const areaInflight = new Map();
 const CACHE_TTL = 15 * 60 * 1000;
 
 async function analyseArea(lat, lon, radius = RADIUS) {
   const key = `${lat.toFixed(3)},${lon.toFixed(3)},${radius}`;
   const hit = areaCache.get(key);
   if (hit && Date.now() - hit.t < CACHE_TTL) return hit.v;
+  if (areaInflight.has(key)) return areaInflight.get(key); // reuse an in-flight request
 
-  const places = await getAreaPlaces(lat, lon, radius);
-  places.sort((x, y) => x.distance - y.distance); // near -> far
+  const task = (async () => {
+    const { places, source } = await getAreaPlaces(lat, lon, radius);
+    places.sort((x, y) => x.distance - y.distance); // near -> far
 
-  const used = { hospital: 0, busStop: 0, landmark: 0 };
-  let raw = 0;
-  for (const p of places) {
-    if (used[p.type] >= MAX_PER_TYPE) continue;
-    used[p.type]++;
-    raw += WEIGHTS[p.type] * Math.max(0, 1 - p.distance / radius) * 2;
+    const used = { hospital: 0, busStop: 0, landmark: 0 };
+    let raw = 0;
+    for (const p of places) {
+      if (used[p.type] >= MAX_PER_TYPE) continue;
+      used[p.type]++;
+      raw += WEIGHTS[p.type] * Math.max(0, 1 - p.distance / radius) * 2;
+    }
+    const score = Math.min(100, Math.round(raw));
+    const verdict = score >= 60 ? "Strong opportunity" : score >= 30 ? "Moderate" : "Low";
+    const named = places.filter(p => p.name);
+    const result = {
+      score, verdict, radiusMeters: radius, source, placeCount: places.length,
+      landmark: named[0] || null,
+      nearestHospital: named.find(p => p.type === "hospital") || places.find(p => p.type === "hospital") || null,
+      nearestBusStop: places.find(p => p.type === "busStop") || null,
+      counts: used,
+      top5: named.slice(0, 5),
+    };
+    areaCache.set(key, { t: Date.now(), v: result });
+    return result;
+  })();
+
+  areaInflight.set(key, task);
+  try {
+    return await task;
+  } finally {
+    if (areaInflight.get(key) === task) areaInflight.delete(key);
   }
-  const score = Math.min(100, Math.round(raw));
-  const verdict = score >= 60 ? "Strong opportunity" : score >= 30 ? "Moderate" : "Low";
-  const named = places.filter(p => p.name);
-  const result = {
-    score, verdict, radiusMeters: radius,
-    landmark: named[0] || null,
-    nearestHospital: named.find(p => p.type === "hospital") || places.find(p => p.type === "hospital") || null,
-    nearestBusStop: places.find(p => p.type === "busStop") || null,
-    counts: used,
-    top5: named.slice(0, 5),
-  };
-  areaCache.set(key, { t: Date.now(), v: result });
-  return result;
 }
 
 // ===== 6. WhatsApp preview: card image + Open Graph tags =====
@@ -762,6 +777,26 @@ app.get("/health", (_, res) => res.send("ok"));
 
 app.get("/version", (_, res) => res.json({ version: VERSION, clients: Object.keys(clients) }));
 
+// Diagnostic: see exactly what each map source returns for a point.
+// /admin/mapcheck?key=ADMIN_KEY&lat=19.0732&lon=72.9973
+app.get("/admin/mapcheck", async (req, res) => {
+  if (req.query.key !== ADMIN_KEY) return res.status(401).send("Unauthorized");
+  const lat = Number(req.query.lat || 19.0732);
+  const lon = Number(req.query.lon || 72.9973);
+  const out = { lat, lon, radius: RADIUS, geoapifyKeySet: !!GEOAPIFY_API_KEY };
+  if (GEOAPIFY_API_KEY) {
+    try {
+      const p = await fetchPlacesGeoapify(lat, lon, RADIUS);
+      out.geoapify = { ok: true, count: p.length, sample: p.slice(0, 5) };
+    } catch (e) { out.geoapify = { ok: false, error: e.message }; }
+  }
+  try {
+    const el = await fetchPlaces(lat, lon, RADIUS);
+    out.overpass = { ok: true, rawCount: el.length, places: overpassToPlaces(lat, lon, el).slice(0, 5) };
+  } catch (e) { out.overpass = { ok: false, error: e.message }; }
+  res.json(out);
+});
+
 // ===== 8. Admin dashboard: /admin?key=ADMIN_KEY =====
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const fmt = p => p ? `${esc(p.name || "(no name)")} <small>(${p.distance} m)</small>` : "-";
@@ -795,7 +830,7 @@ app.get("/admin", (req, res) => {
           : a.approximate
             ? "<br><small>Approximate IP location</small>"
             : ""
-      }`;
+      }${a.source ? `<br><small>src: ${esc(a.source)} (${a.placeCount || 0} places)</small>` : ""}`;
       lm = fmt(a.landmark); hosp = fmt(a.nearestHospital); bus = fmt(a.nearestBusStop);
     }
     return `<tr><td>${esc(v.time.replace("T", " ").slice(0, 19))}</td><td>${esc(v.clientId)}</td>
