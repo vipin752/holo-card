@@ -92,7 +92,7 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v4.1 (Contact-first + optional name + location intelligence)";
+const VERSION = "Holo Card v4.2 (Contact-first minimal; location UI deferred)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
