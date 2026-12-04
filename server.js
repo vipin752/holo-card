@@ -1,4 +1,4 @@
-// Holo Card v2.8 - final. Run: npm install && npm start
+// Holo Card v2.9 - final. Run: npm install && npm start
 // Folder layout (Windows example):
 //   C:\Users\Admin\public\holo-card\server.js
 //   C:\Users\Admin\public\holo-card\package.json
@@ -13,7 +13,7 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v2.8";
+const VERSION = "Holo Card v2.9";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -111,7 +111,7 @@ const OVERPASS = [
   "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
   "https://overpass.openstreetmap.ru/cgi/interpreter",
 ];
-const UA = "HoloCard/2.8 (business-card area finder)";
+const UA = "HoloCard/2.9 (business-card area finder)";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function fetchPlaces(lat, lon, radius) {

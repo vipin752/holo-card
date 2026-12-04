@@ -118,8 +118,12 @@
     else askLocation(true);
   };
 
-  // Silent probe on open: works on desktop; on mobile it just prompts the tap.
-  window.addEventListener("load", () => askLocation(false));
+  // On open: log the visit right away (so every open is recorded, with or
+  // without location), then try to add location silently on top.
+  window.addEventListener("load", () => {
+    send({}, null);        // records the page open as a visit (location fills in later)
+    askLocation(false);    // silent location attempt; updates the same visit on success
+  });
 </script>
 </body>
 </html>
