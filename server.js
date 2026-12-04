@@ -13,7 +13,7 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v2.12";
+const VERSION = "Holo Card v2.13";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -25,7 +25,13 @@ const DATA_FILE = path.join(__dirname, "visits.json");
 //   ALERT_FROM     = optional sender; defaults to Resend's test sender
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const ALERT_EMAIL = process.env.ALERT_EMAIL;
-const ALERT_FROM = process.env.ALERT_FROM || "Holo Card <onboarding@resend.dev>";
+let ALERT_FROM = process.env.ALERT_FROM || "Holo Card <onboarding@resend.dev>";
+// You can't send FROM a free-mail domain on Resend (it can't be verified).
+// If someone sets ALERT_FROM to a gmail/yahoo/etc address, fall back to the test sender.
+if (/@(gmail|googlemail|yahoo|outlook|hotmail|live|msn|icloud|me|proton|protonmail|aol)\./i.test(ALERT_FROM)) {
+  console.warn("ALERT_FROM uses a free-mail domain that Resend can't verify; using onboarding@resend.dev instead");
+  ALERT_FROM = "Holo Card <onboarding@resend.dev>";
+}
 
 async function emailVisit(visit) {
   if (!RESEND_API_KEY || !ALERT_EMAIL) return;
