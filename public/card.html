@@ -139,13 +139,22 @@
     }, 600);
   });
 
-  // Call enquiry is driven by the LINK click (no separate button). On click we
-  // store the name + mark the call, then let the tel: link open the dialer.
-  $("phone").addEventListener("click", () => {
+  // Call enquiry is driven by the LINK click (no separate button). On tap we
+  // store the name + mark the call. If location hasn't been requested yet, this
+  // tap is the user gesture that lets the browser show its permission prompt
+  // ("Allow while visiting / Allow this time / Never"); we request it, then dial.
+  $("phone").addEventListener("click", (e) => {
     const name = currentName();
     if (name) lastSavedName = name;
     sendVisit({ visitorName: name || undefined, contactAction: "call" }).catch(() => {});
-    // default navigation (tel:) proceeds
+
+    if (!locationAttempted) {
+      e.preventDefault();                 // hold the dial until the prompt is answered
+      requestLocation().finally(() => {
+        if (phoneHref && phoneHref !== "#") window.location.href = phoneHref;
+      });
+    }
+    // if location was already handled, let the default tel: navigation proceed
   });
 
   // ===== Location: requested automatically when the card opens =====
@@ -210,7 +219,19 @@
       await loadClient();
       await loadConsent();
       await sendVisit();          // record the visit + anonymous cookie
-      await requestLocation();    // ask for location straight away
+
+      // Only auto-capture if permission is already granted (no prompt needed).
+      // Otherwise wait for a tap, so the browser actually shows its prompt
+      // ("Allow while visiting / Allow this time / Never") on mobile.
+      let state = null;
+      try { state = (await navigator.permissions.query({ name: "geolocation" })).state; } catch (_) {}
+      if (state === "granted") {
+        await requestLocation();
+      } else if (state === "denied") {
+        setStatus("Location is blocked for this site. Allow it in your browser to use nearby info.");
+      } else {
+        setStatus("Tap the number to call — we'll ask for your location to show nearby info.");
+      }
     } catch (e) {
       setStatus("");
     }
