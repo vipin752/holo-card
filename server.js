@@ -92,7 +92,7 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v4.8 (admin clear-all data)";
+const VERSION = "Holo Card v4.9 (flag IP-approx as low-confidence)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -147,7 +147,8 @@ async function emailVisit(visit) {
     ${visit.contactAction ? `<p><b>Enquiry:</b> ${escName(visit.contactAction)}${visit.contactedAt ? " at " + visit.contactedAt : ""}</p>` : ""}
     <p><b>Location source:</b> ${sourceLabel}</p>
     <p><b>Location:</b> ${locLine}</p>
-    ${a ? `<p><b>Score:</b> ${a.score}/100 (${a.verdict})<br>
+    ${a && a.approximate ? `<p style="color:#b45309"><b>⚠ Approximate (IP) — city-level, may be 10–50 km from the visitor; not reliable for targeting.</b></p>` : ""}
+    ${a ? `<p><b>Score:</b> ${a.score}/100 (${a.verdict})${a.approximate ? " (approx)" : ""}<br>
       <b>Landmark:</b> ${a.landmark ? a.landmark.name + " (" + a.landmark.distance + " m)" : "-"}<br>
       <b>Nearest hospital:</b> ${a.nearestHospital ? a.nearestHospital.name + " (" + a.nearestHospital.distance + " m)" : "-"}<br>
       <b>Nearest bus stop:</b> ${a.nearestBusStop ? a.nearestBusStop.distance + " m" : "-"}</p>` : ""}`;
@@ -962,7 +963,11 @@ app.get("/admin", (req, res) => {
     if (a && a.status === "processing") score = "Processing…";
     else if (a && (a.status === "failed" || a.error)) score = "Failed: " + esc(a.error || "analysis error");
     else if (a) {
-      score = `<b>${a.score}/100</b><br>${esc(a.verdict)}${a.source ? `<br><small>src: ${esc(a.source)} (${a.placeCount || 0} places)</small>` : ""}`;
+      // IP-approx is city-level only (can be 10-50 km off), so flag it as
+      // low-confidence and don't present the score as reliable targeting.
+      const lowConf = a.approximate
+        ? `<br><small style="color:#b45309">⚠ approx IP — city-level, may be far from the visitor; not reliable</small>` : "";
+      score = `<b>${a.score}/100</b>${a.approximate ? " <small>(approx)</small>" : ""}<br>${esc(a.verdict)}${a.source ? `<br><small>src: ${esc(a.source)} (${a.placeCount || 0} places)</small>` : ""}${lowConf}`;
       lm = fmt(a.landmark); hosp = fmt(a.nearestHospital); bus = fmt(a.nearestBusStop);
     }
     // Visitor: voluntarily entered name, else "Anonymous visitor". Legacy phone kept readable.
