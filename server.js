@@ -1,4 +1,4 @@
-// Holo Card v2.6 - final. Run: npm install && npm start
+// Holo Card v2.7 - final. Run: npm install && npm start
 // Folder layout (Windows example):
 //   C:\Users\Admin\public\holo-card\server.js
 //   C:\Users\Admin\public\holo-card\package.json
@@ -13,7 +13,7 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v2.6";
+const VERSION = "Holo Card v2.7";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -103,14 +103,20 @@ function distM(lat1, lon1, lat2, lon2) {
 }
 
 // ===== 5. Area analysis: nearest first =====
+// Several public Overpass mirrors. We rotate through them and retry on 429
+// (rate limit), which the free servers return when hit too often.
 const OVERPASS = [
   "https://overpass-api.de/api/interpreter",
   "https://overpass.kumi.systems/api/interpreter",
+  "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+  "https://overpass.openstreetmap.ru/cgi/interpreter",
 ];
+const UA = "HoloCard/2.7 (business-card area finder)";
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function fetchPlaces(lat, lon, radius) {
   const a = `(around:${radius},${lat},${lon})`;
-  const q = `[out:json][timeout:20];(
+  const q = `[out:json][timeout:25];(
     nwr["amenity"~"^(hospital|clinic)$"]${a};
     nwr["highway"="bus_stop"]${a};
     nwr["public_transport"="platform"]${a};
@@ -119,22 +125,29 @@ async function fetchPlaces(lat, lon, radius) {
     nwr["historic"]["name"]${a};
     nwr["amenity"~"^(place_of_worship|marketplace|school|college|university|bank)$"]["name"]${a};
   );out tags center;`;
+
   let lastErr;
-  for (const url of OVERPASS) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 20000);
-    try {
-      const r = await fetch(url, {
-        method: "POST", signal: ctrl.signal,
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: "data=" + encodeURIComponent(q),
-      });
-      if (!r.ok) throw new Error("HTTP " + r.status);
-      return (await r.json()).elements || [];
-    } catch (e) { lastErr = e; }
-    finally { clearTimeout(timer); }
+  // Two passes over the mirrors, backing off between attempts, so a 429 or a
+  // momentary failure doesn't give up immediately. Runs in the background.
+  for (let pass = 0; pass < 2; pass++) {
+    for (const url of OVERPASS) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 25000);
+      try {
+        const r = await fetch(url, {
+          method: "POST", signal: ctrl.signal,
+          headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA },
+          body: "data=" + encodeURIComponent(q),
+        });
+        if (r.status === 429 || r.status === 504) { lastErr = new Error("HTTP " + r.status); await sleep(1500); continue; }
+        if (!r.ok) { lastErr = new Error("HTTP " + r.status); continue; }
+        return (await r.json()).elements || [];
+      } catch (e) { lastErr = e; }
+      finally { clearTimeout(timer); }
+    }
+    if (pass === 0) await sleep(2000); // wait before the second pass
   }
-  throw new Error("Map service unavailable: " + (lastErr && lastErr.message));
+  throw new Error("Map service busy: " + (lastErr && lastErr.message));
 }
 
 function classify(t) {
@@ -143,7 +156,16 @@ function classify(t) {
   return "landmark";
 }
 
+// Cache results by ~100 m grid for 15 min, so repeated nearby lookups
+// (e.g. testing the same spot) reuse one map request instead of causing 429s.
+const areaCache = new Map();
+const CACHE_TTL = 15 * 60 * 1000;
+
 async function analyseArea(lat, lon, radius = RADIUS) {
+  const key = `${lat.toFixed(3)},${lon.toFixed(3)},${radius}`;
+  const hit = areaCache.get(key);
+  if (hit && Date.now() - hit.t < CACHE_TTL) return hit.v;
+
   const elements = await fetchPlaces(lat, lon, radius);
   const places = [];
   for (const el of elements) {
@@ -165,7 +187,7 @@ async function analyseArea(lat, lon, radius = RADIUS) {
   const score = Math.min(100, Math.round(raw));
   const verdict = score >= 60 ? "Strong opportunity" : score >= 30 ? "Moderate" : "Low";
   const named = places.filter(p => p.name);
-  return {
+  const result = {
     score, verdict, radiusMeters: radius,
     landmark: named[0] || null,
     nearestHospital: named.find(p => p.type === "hospital") || places.find(p => p.type === "hospital") || null,
@@ -173,6 +195,8 @@ async function analyseArea(lat, lon, radius = RADIUS) {
     counts: used,
     top5: named.slice(0, 5),
   };
+  areaCache.set(key, { t: Date.now(), v: result });
+  return result;
 }
 
 // ===== 6. WhatsApp preview: card image + Open Graph tags =====
@@ -345,7 +369,7 @@ app.get("/admin", (req, res) => {
       <td>${esc(v.visitorName || "-")}<br>${esc(v.visitorPhone || "")}</td><td>${loc}</td>
       <td>${lm}</td><td>${hosp}</td><td>${bus}</td><td>${score}</td></tr>`;
   }).join("");
-  res.send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Visits</title>
+  res.send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="15"><title>Visits</title>
   <style>body{font-family:sans-serif;padding:12px}table{border-collapse:collapse;width:100%;font-size:13px}
   td,th{border:1px solid #ccc;padding:6px;vertical-align:top}th{background:#eef}</style>
   <h2>Card visits (${visits.length})</h2>
