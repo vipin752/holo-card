@@ -1,0 +1,290 @@
+// Holo Card v2.2 - final. Run: npm install && npm start
+// Folder layout (Windows example):
+//   C:\Users\Admin\public\holo-card\server.js
+//   C:\Users\Admin\public\holo-card\package.json
+//   C:\Users\Admin\public\holo-card\public\card.html
+// All paths below are relative to this file, so the folder can live anywhere.
+const express = require("express");
+const fs = require("fs");
+const path = require("path");
+const { Resvg } = require("@resvg/resvg-js");
+
+const app = express();
+app.use(express.json());
+app.use(express.static(path.join(__dirname, "public"), { index: false }));
+
+const VERSION = "Holo Card v2.2";
+const PORT = process.env.PORT || 3000;
+const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
+const RADIUS = Number(process.env.RADIUS_METERS || 1500);
+const DATA_FILE = path.join(__dirname, "visits.json");
+
+// ===== 1. Clients: each gets link /c/<id> =====
+const clients = {
+  demo: {
+    name: "Vipin Enterprises",
+    tagline: "B2B Supplies & Solutions",
+    phone: "+91 90000 00000",
+    email: "hello@example.com",
+    website: "https://example.com",
+  },
+  pietrader: {
+    name: "PIE Trader",
+    tagline: "Personal Institutional Engine",
+    person: "Vipin",
+    role: "Founder",
+    phone: "+91 90000 00000",
+    email: "hello@pietrader.example",
+    website: "https://example.com",
+    colors: ["#00e5ff", "#a855f7"], // card gradient
+  },
+};
+
+// ===== 2. Scoring weights (higher = more important) =====
+const WEIGHTS = { hospital: 5, busStop: 3, landmark: 2 };
+const MAX_PER_TYPE = 5; // nearest 5 of each type are counted
+
+// ===== 3. Storage =====
+let visits = [];
+try { visits = JSON.parse(fs.readFileSync(DATA_FILE, "utf8")); } catch (_) {}
+function saveVisits() {
+  try { fs.writeFileSync(DATA_FILE, JSON.stringify(visits, null, 2)); } catch (_) {}
+}
+
+// ===== 4. Distance in meters (Haversine) =====
+function distM(lat1, lon1, lat2, lon2) {
+  const R = 6371000, toR = x => (x * Math.PI) / 180;
+  const dLat = toR(lat2 - lat1), dLon = toR(lon2 - lon1);
+  const h = Math.sin(dLat / 2) ** 2 +
+    Math.cos(toR(lat1)) * Math.cos(toR(lat2)) * Math.sin(dLon / 2) ** 2;
+  return Math.round(2 * R * Math.asin(Math.sqrt(h)));
+}
+
+// ===== 5. Area analysis: nearest first =====
+const OVERPASS = [
+  "https://overpass-api.de/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter",
+];
+
+async function fetchPlaces(lat, lon, radius) {
+  const a = `(around:${radius},${lat},${lon})`;
+  const q = `[out:json][timeout:20];(
+    nwr["amenity"~"^(hospital|clinic)$"]${a};
+    nwr["highway"="bus_stop"]${a};
+    nwr["public_transport"="platform"]${a};
+    nwr["railway"="station"]${a};
+    nwr["tourism"]["name"]${a};
+    nwr["historic"]["name"]${a};
+    nwr["amenity"~"^(place_of_worship|marketplace|school|college|university|bank)$"]["name"]${a};
+  );out tags center;`;
+  let lastErr;
+  for (const url of OVERPASS) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 20000);
+    try {
+      const r = await fetch(url, {
+        method: "POST", signal: ctrl.signal,
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: "data=" + encodeURIComponent(q),
+      });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return (await r.json()).elements || [];
+    } catch (e) { lastErr = e; }
+    finally { clearTimeout(timer); }
+  }
+  throw new Error("Map service unavailable: " + (lastErr && lastErr.message));
+}
+
+function classify(t) {
+  if (t.amenity === "hospital" || t.amenity === "clinic") return "hospital";
+  if (t.highway === "bus_stop" || t.public_transport === "platform") return "busStop";
+  return "landmark";
+}
+
+async function analyseArea(lat, lon, radius = RADIUS) {
+  const elements = await fetchPlaces(lat, lon, radius);
+  const places = [];
+  for (const el of elements) {
+    const t = el.tags || {};
+    const pLat = el.lat ?? (el.center && el.center.lat);
+    const pLon = el.lon ?? (el.center && el.center.lon);
+    if (pLat == null || pLon == null) continue;
+    places.push({ type: classify(t), name: t.name || null, distance: distM(lat, lon, pLat, pLon) });
+  }
+  places.sort((x, y) => x.distance - y.distance); // near -> far
+
+  const used = { hospital: 0, busStop: 0, landmark: 0 };
+  let raw = 0;
+  for (const p of places) {
+    if (used[p.type] >= MAX_PER_TYPE) continue;
+    used[p.type]++;
+    raw += WEIGHTS[p.type] * Math.max(0, 1 - p.distance / radius) * 2;
+  }
+  const score = Math.min(100, Math.round(raw));
+  const verdict = score >= 60 ? "Strong opportunity" : score >= 30 ? "Moderate" : "Low";
+  const named = places.filter(p => p.name);
+  return {
+    score, verdict, radiusMeters: radius,
+    landmark: named[0] || null,
+    nearestHospital: named.find(p => p.type === "hospital") || places.find(p => p.type === "hospital") || null,
+    nearestBusStop: places.find(p => p.type === "busStop") || null,
+    counts: used,
+    top5: named.slice(0, 5),
+  };
+}
+
+// ===== 6. WhatsApp preview: card image + Open Graph tags =====
+const FONT_DIR = path.join(path.dirname(require.resolve("dejavu-fonts-ttf/package.json")), "ttf");
+const FONTS = ["DejaVuSans.ttf", "DejaVuSans-Bold.ttf"].map(f => path.join(FONT_DIR, f));
+const xml = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" }[c]));
+const imgCache = {};
+
+function cardSvg(c) {
+  const [c1, c2] = c.colors || ["#00e5ff", "#a855f7"];
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b1020"/><stop offset="1" stop-color="#1b2340"/></linearGradient>
+    <linearGradient id="holo" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="${c1}" stop-opacity="0.55"/><stop offset="0.5" stop-color="#ffd500" stop-opacity="0.25"/>
+      <stop offset="1" stop-color="${c2}" stop-opacity="0.55"/></linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="${c1}"/><stop offset="1" stop-color="${c2}"/></linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <rect x="70" y="60" width="1060" height="510" rx="36" fill="#11162b" stroke="url(#bar)" stroke-width="4"/>
+  <rect x="70" y="60" width="1060" height="510" rx="36" fill="url(#holo)" opacity="0.35"/>
+  <circle cx="1010" cy="190" r="70" fill="url(#bar)" opacity="0.9"/>
+  <text x="1010" y="212" text-anchor="middle" font-family="DejaVu Sans" font-weight="bold" font-size="60" fill="#0b1020">${xml((c.name || "?").trim().charAt(0))}</text>
+  <text x="130" y="200" font-family="DejaVu Sans" font-weight="bold" font-size="76" fill="#eef2ff">${xml(c.name)}</text>
+  <text x="130" y="260" font-family="DejaVu Sans" font-size="34" fill="#9aa4c7">${xml(c.tagline)}</text>
+  <rect x="130" y="295" width="220" height="6" rx="3" fill="url(#bar)"/>
+  ${c.person ? `<text x="130" y="370" font-family="DejaVu Sans" font-weight="bold" font-size="36" fill="#eef2ff">${xml(c.person)}${c.role ? " · " + xml(c.role) : ""}</text>` : ""}
+  <text x="130" y="430" font-family="DejaVu Sans" font-size="30" fill="#7dd3fc">${xml(c.phone)}</text>
+  <text x="130" y="475" font-family="DejaVu Sans" font-size="30" fill="#7dd3fc">${xml(c.email)}</text>
+  <text x="130" y="530" font-family="DejaVu Sans" font-size="26" fill="#9aa4c7">Tap to view the full card</text>
+</svg>`;
+}
+
+app.get("/og/:clientId.png", (req, res) => {
+  req.params.clientId = normId(req.params.clientId);
+  const c = clients[req.params.clientId];
+  if (!c) return res.status(404).end();
+  if (!imgCache[req.params.clientId]) {
+    const r = new Resvg(cardSvg(c), { font: { fontFiles: FONTS, loadSystemFonts: false, defaultFontFamily: "DejaVu Sans" } });
+    imgCache[req.params.clientId] = r.render().asPng();
+  }
+  res.set("Content-Type", "image/png");
+  res.set("Cache-Control", "public, max-age=86400");
+  res.send(imgCache[req.params.clientId]);
+});
+
+const CARD_HTML = fs.readFileSync(path.join(__dirname, "public", "card.html"), "utf8");
+function baseUrl(req) {
+  const proto = (req.headers["x-forwarded-proto"] || req.protocol || "https").split(",")[0];
+  return `${proto}://${req.headers["x-forwarded-host"] || req.headers.host}`;
+}
+
+// ===== 7. Routes =====
+app.get("/", (_, res) => res.redirect("/c/pietrader"));
+
+// Accept any case / extra spaces: /c/PIETRADER, /c/pietrader/ etc.
+const normId = s => String(s || "").trim().toLowerCase();
+function notFound(req, res) {
+  const links = Object.keys(clients).map(k => `<li><a href="/c/${k}">/c/${k}</a></li>`).join("");
+  res.status(404).send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+  <body style="font-family:sans-serif;padding:16px"><h3>Card not found: "${esc(req.params.clientId)}"</h3>
+  <p>Available cards on this server (${VERSION}):</p><ul>${links}</ul></body>`);
+}
+
+app.get("/c/:clientId", (req, res) => {
+  const id = normId(req.params.clientId);
+  if (!clients[id]) return notFound(req, res);
+  const c = clients[id], base = baseUrl(req);
+  const og = `
+<meta property="og:type" content="website">
+<meta property="og:title" content="${xml(c.name)}">
+<meta property="og:description" content="${xml(c.tagline)} · Tap to view the business card">
+<meta property="og:url" content="${base}/c/${id}">
+<meta property="og:image" content="${base}/og/${id}.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<title>${xml(c.name)}</title>`;
+  res.set("Content-Type", "text/html; charset=utf-8");
+  res.send(CARD_HTML.replace("<!--OG-->", og).replace("<!--IMG-->", `<img class="cardimg" src="/og/${id}.png" alt="${xml(c.name)} card">`));
+});
+
+app.get("/api/client/:clientId", (req, res) => {
+  const c = clients[normId(req.params.clientId)];
+  if (!c) return res.status(404).json({ error: "not found" });
+  res.json(c);
+});
+
+// Respond instantly; analysis runs in background
+app.post("/api/visit", (req, res) => {
+  const { lat, lon, accuracy, visitorName, visitorPhone } = req.body || {};
+  const clientId = normId((req.body || {}).clientId);
+  if (!clients[clientId]) return res.status(400).json({ error: "bad client" });
+  const hasLoc = typeof lat === "number" && typeof lon === "number";
+  const visit = {
+    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    time: new Date().toISOString(), clientId,
+    visitorName: visitorName || null, visitorPhone: visitorPhone || null,
+    location: hasLoc ? { lat, lon, accuracy: accuracy || null } : null,
+    analysis: hasLoc ? { status: "processing" } : null,
+  };
+  visits.push(visit);
+  saveVisits();
+  res.json({ ok: true });
+  if (hasLoc) {
+    analyseArea(lat, lon)
+      .then(a => { visit.analysis = a; saveVisits(); })
+      .catch(e => { visit.analysis = { error: e.message }; saveVisits(); });
+  }
+});
+
+app.get("/health", (_, res) => res.send("ok"));
+
+app.get("/version", (_, res) => res.json({ version: VERSION, clients: Object.keys(clients) }));
+
+// ===== 8. Admin dashboard: /admin?key=ADMIN_KEY =====
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fmt = p => p ? `${esc(p.name || "(no name)")} <small>(${p.distance} m)</small>` : "-";
+
+app.get("/admin", (req, res) => {
+  if (req.query.key !== ADMIN_KEY) return res.status(401).send("Unauthorized");
+  const rows = visits.slice().reverse().map(v => {
+    const loc = v.location
+      ? `<a href="https://www.google.com/maps?q=${v.location.lat},${v.location.lon}" target="_blank">Map</a>`
+      : "Not shared";
+    const a = v.analysis;
+    let score = "-", lm = "-", hosp = "-", bus = "-";
+    if (a && a.status === "processing") score = "Processing... refresh";
+    else if (a && a.error) score = "Error: " + esc(a.error);
+    else if (a) {
+      score = `<b>${a.score}/100</b><br>${esc(a.verdict)}`;
+      lm = fmt(a.landmark); hosp = fmt(a.nearestHospital); bus = fmt(a.nearestBusStop);
+    }
+    return `<tr><td>${esc(v.time.replace("T", " ").slice(0, 19))}</td><td>${esc(v.clientId)}</td>
+      <td>${esc(v.visitorName || "-")}<br>${esc(v.visitorPhone || "")}</td><td>${loc}</td>
+      <td>${lm}</td><td>${hosp}</td><td>${bus}</td><td>${score}</td></tr>`;
+  }).join("");
+  res.send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Visits</title>
+  <style>body{font-family:sans-serif;padding:12px}table{border-collapse:collapse;width:100%;font-size:13px}
+  td,th{border:1px solid #ccc;padding:6px;vertical-align:top}th{background:#eef}</style>
+  <h2>Card visits (${visits.length})</h2>
+  <table><tr><th>Time (UTC)</th><th>Client</th><th>Visitor</th><th>Location</th><th>Landmark</th>
+  <th>Nearest hospital</th><th>Nearest bus stop</th><th>Score</th></tr>${rows}</table>`);
+});
+
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`${VERSION} running from: ${__dirname}`);
+    console.log("Open these links:");
+    for (const k of Object.keys(clients)) console.log(`  http://localhost:${PORT}/c/${k}`);
+    console.log(`  Dashboard: http://localhost:${PORT}/admin?key=${ADMIN_KEY}`);
+  }).on("error", e => {
+    if (e.code === "EADDRINUSE") console.error(`Port ${PORT} is busy - an old server is still running. Close that window, or run: set PORT=3001 && npm start`);
+    else console.error(e);
+  });
+}
+module.exports = { app, analyseArea, distM };

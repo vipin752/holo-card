@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--OG-->
+<style>
+  body{margin:0;min-height:100vh;background:#0b1020;color:#eef2ff;font-family:system-ui,sans-serif;
+       display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box}
+  .wrap{width:100%;max-width:380px}
+  .cardimg{width:100%;border-radius:14px;display:block;margin-bottom:16px;box-shadow:0 10px 40px rgba(0,0,0,.5)}
+  .card{position:relative;border-radius:18px;padding:24px;overflow:hidden;
+        background:linear-gradient(135deg,#1b2340,#11162b);border:1px solid #2c3766;box-shadow:0 10px 40px rgba(0,0,0,.5)}
+  .card::before{content:"";position:absolute;inset:-50%;
+        background:conic-gradient(#ff00cc33,#00e5ff33,#7cff0033,#ffd50033,#ff00cc33);
+        animation:spin 8s linear infinite;filter:blur(30px)}
+  .card>*{position:relative}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  h1{margin:0 0 4px;font-size:24px}.tag{color:#9aa4c7;margin-bottom:18px}
+  .row{margin:6px 0}.row a{color:#7dd3fc;text-decoration:none}
+  .box{margin-top:16px;background:#151b35;border:1px solid #2c3766;border-radius:14px;padding:16px}
+  input{width:100%;box-sizing:border-box;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #2c3766;
+        background:#0f1430;color:#eef2ff;font-size:15px}
+  button{width:100%;padding:13px;margin-top:8px;border:0;border-radius:10px;font-size:16px;font-weight:600;
+        background:linear-gradient(90deg,#00e5ff,#a855f7);color:#0b1020}
+  button:disabled{opacity:.6}
+  .note{font-size:12px;color:#9aa4c7;margin-top:8px}.result{margin-top:12px;font-size:15px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <!--IMG-->
+  <div class="card">
+    <h1 id="name">&nbsp;</h1><div class="tag" id="tagline"></div>
+    <div class="row">📞 <a id="phone"></a></div>
+    <div class="row">✉️ <a id="email"></a></div>
+    <div class="row">🌐 <a id="website" target="_blank"></a></div>
+  </div>
+  <div class="box">
+    <b>See offers near you</b>
+    <input id="vname" placeholder="Your name (optional)">
+    <input id="vphone" placeholder="Your phone (optional)" inputmode="tel">
+    <button id="go">Show nearby offers</button>
+    <div class="note">We use your current location once, only if you tap Allow, to show offers for your area. We do not track you.</div>
+    <div class="result" id="result"></div>
+  </div>
+</div>
+<script>
+  const $ = id => document.getElementById(id);
+  const clientId = location.pathname.split("/").filter(Boolean).pop().toLowerCase();
+  fetch("/api/client/" + clientId).then(r => r.json()).then(c => {
+    $("name").textContent = c.name; $("tagline").textContent = c.tagline;
+    $("phone").textContent = c.phone; $("phone").href = "tel:" + c.phone;
+    $("email").textContent = c.email; $("email").href = "mailto:" + c.email;
+    $("website").textContent = c.website; $("website").href = c.website;
+  }).catch(() => {});
+
+  function send(extra) {
+    const body = JSON.stringify({ clientId, visitorName: $("vname").value, visitorPhone: $("vphone").value, ...extra });
+    // fire and forget - user never waits for the area analysis
+    fetch("/api/visit", { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: true }).catch(() => {});
+    $("result").textContent = "Thank you! We'll share offers for your area shortly.";
+  }
+
+  $("go").onclick = () => {
+    $("go").disabled = true; $("result").textContent = "Getting your location…";
+    if (!navigator.geolocation) return send({});
+    navigator.geolocation.getCurrentPosition(
+      p => send({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: Math.round(p.coords.accuracy) }),
+      () => send({}),
+      { enableHighAccuracy: true, timeout: 8000, maximumAge: 120000 }
+    );
+  };
+</script>
+</body>
+</html>
