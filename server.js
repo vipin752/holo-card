@@ -13,7 +13,7 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v2.14";
+const VERSION = "Holo Card v2.15";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -59,16 +59,31 @@ async function emailVisit(visit) {
   } catch (e) { console.error("email failed:", e.message); }
 }
 
-// Email once per visit, when it has something worth sending (a lead or a score).
-function maybeEmail(visit) {
+// After the score is ready we wait a short grace window for the visitor to
+// type their name/phone, so the single email we send includes them. If details
+// are already present we send at once; if none arrive within the window we send
+// what we have. Timers are kept outside the visit object (not persisted).
+const EMAIL_GRACE_MS = Number(process.env.EMAIL_GRACE_SECONDS || 45) * 1000;
+const emailTimers = new Map();
+
+function fireEmail(visit) {
   if (visit.emailed) return;
-  // Wait: if area analysis is still running, don't send half data now.
-  // The analysis callback calls maybeEmail again once the score is ready.
-  if (visit.analysis && visit.analysis.status === "processing") return;
-  const worth = visit.visitorName || visit.visitorPhone || (visit.analysis && visit.analysis.score != null);
-  if (!worth) return;
+  const t = emailTimers.get(visit.id);
+  if (t) { clearTimeout(t); emailTimers.delete(visit.id); }
   visit.emailed = true;
   emailVisit(visit);
+}
+
+// Email once per visit, with the most complete data.
+function maybeEmail(visit) {
+  if (visit.emailed) return;
+  if (visit.analysis && visit.analysis.status === "processing") return; // wait for score
+  const worth = visit.visitorName || visit.visitorPhone || (visit.analysis && visit.analysis.score != null);
+  if (!worth) return;
+  // Have name/phone already -> send now. Otherwise wait the grace window for them.
+  if (visit.visitorName || visit.visitorPhone) { fireEmail(visit); return; }
+  if (emailTimers.has(visit.id)) return; // already waiting
+  emailTimers.set(visit.id, setTimeout(() => fireEmail(visit), EMAIL_GRACE_MS));
 }
 
 // ===== 1. Clients: each gets link /c/<id> =====
