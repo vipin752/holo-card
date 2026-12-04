@@ -235,6 +235,19 @@
 
   $("retryLocation").addEventListener("click", () => { locationAttempted = false; requestLocation(); });
 
+  // Request location on the first user gesture (a tap/keypress). This lets the
+  // browser show its permission prompt and capture EXACT GPS before the visitor
+  // taps Call now, so the dialler is never delayed. Fires at most once.
+  function armLocationOnFirstGesture() {
+    const once = () => {
+      document.removeEventListener("pointerdown", once, true);
+      document.removeEventListener("keydown", once, true);
+      if (!locationAttempted) requestLocation().catch(() => {});
+    };
+    document.addEventListener("pointerdown", once, true);
+    document.addEventListener("keydown", once, true);
+  }
+
   async function onOpen() {
     try {
       await loadClient();
@@ -260,7 +273,10 @@
             : "Location is blocked; an approximate area may be used.");
         } catch (_) { setStatus("Location is blocked for this site."); }
       } else {
-        setStatus("Tap “Call now” to connect — we'll ask to share your location.");
+        // Undecided: capture location on the FIRST interaction (any tap) so exact
+        // GPS is obtained before the call, keeping the dialler instant.
+        setStatus("We'll ask to share your location for nearby info.");
+        armLocationOnFirstGesture();
       }
     } catch (e) {
       setStatus("");
