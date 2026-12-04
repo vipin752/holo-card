@@ -92,7 +92,7 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v3.2 (Phase 2 + Geoapify + diagnostics)";
+const VERSION = "Holo Card v3.3 (Phase 2 + Geoapify incl. IP)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -261,8 +261,27 @@ function persist(visit) {
 }
 
 // Approximate (city-level) location from IP - fallback only when GPS is denied/unavailable.
+// Tries Geoapify IP info first (reliable from cloud hosts), then ipapi.co.
 async function ipLocate(ip) {
   if (!ip || ip === "127.0.0.1" || ip === "::1" || ip.startsWith("::ffff:127")) return null;
+
+  if (process.env.GEOAPIFY_API_KEY) {
+    try {
+      const r = await fetch(
+        `https://api.geoapify.com/v1/ipinfo?ip=${encodeURIComponent(ip)}&apiKey=${process.env.GEOAPIFY_API_KEY}`,
+        { signal: AbortSignal.timeout(8000) });
+      if (r.ok) {
+        const j = await r.json();
+        const lat = j.location && j.location.latitude;
+        const lon = j.location && j.location.longitude;
+        if (typeof lat === "number" && typeof lon === "number") {
+          const city = [j.city && j.city.name, j.state && j.state.name].filter(Boolean).join(", ") || null;
+          return { lat, lon, city, source: "ip-approx" };
+        }
+      }
+    } catch (_) {}
+  }
+
   try {
     const r = await fetch(`https://ipapi.co/${encodeURIComponent(ip)}/json/`, { signal: AbortSignal.timeout(8000) });
     if (!r.ok) return null;
