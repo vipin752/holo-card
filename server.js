@@ -13,11 +13,54 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v2.11";
+const VERSION = "Holo Card v2.12";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
 const DATA_FILE = path.join(__dirname, "visits.json");
+
+// Email alert on each lead (optional, for POC). Set these env vars to enable:
+//   RESEND_API_KEY = your Resend API key
+//   ALERT_EMAIL    = where to send the alert (your inbox)
+//   ALERT_FROM     = optional sender; defaults to Resend's test sender
+const RESEND_API_KEY = process.env.RESEND_API_KEY;
+const ALERT_EMAIL = process.env.ALERT_EMAIL;
+const ALERT_FROM = process.env.ALERT_FROM || "Holo Card <onboarding@resend.dev>";
+
+async function emailVisit(visit) {
+  if (!RESEND_API_KEY || !ALERT_EMAIL) return;
+  const a = visit.analysis && visit.analysis.score != null ? visit.analysis : null;
+  const locLine = visit.location
+    ? `<a href="https://www.google.com/maps?q=${visit.location.lat},${visit.location.lon}">Open in Google Maps</a> (exact)`
+    : visit.locationApprox
+      ? `~${visit.locationApprox.city || "area"} (approx, from IP)`
+      : (visit.geoError ? `Not shared (${visit.geoError})` : "Not shared");
+  const html = `<h3>New card visit - ${visit.clientId}</h3>
+    <p><b>Time:</b> ${visit.time}</p>
+    <p><b>Name:</b> ${visit.visitorName || "-"}<br><b>Phone:</b> ${visit.visitorPhone || "-"}</p>
+    <p><b>Location:</b> ${locLine}</p>
+    ${a ? `<p><b>Score:</b> ${a.score}/100 (${a.verdict})<br>
+      <b>Landmark:</b> ${a.landmark ? a.landmark.name + " (" + a.landmark.distance + " m)" : "-"}<br>
+      <b>Nearest hospital:</b> ${a.nearestHospital ? a.nearestHospital.name + " (" + a.nearestHospital.distance + " m)" : "-"}<br>
+      <b>Nearest bus stop:</b> ${a.nearestBusStop ? a.nearestBusStop.distance + " m" : "-"}</p>` : ""}`;
+  try {
+    const r = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + RESEND_API_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ from: ALERT_FROM, to: [ALERT_EMAIL], subject: `New visit: ${visit.clientId}${visit.visitorName ? " - " + visit.visitorName : ""}`, html }),
+    });
+    if (!r.ok) console.error("email failed: HTTP " + r.status, (await r.text()).slice(0, 200));
+  } catch (e) { console.error("email failed:", e.message); }
+}
+
+// Email once per visit, when it has something worth sending (a lead or a score).
+function maybeEmail(visit) {
+  if (visit.emailed) return;
+  const worth = visit.visitorName || visit.visitorPhone || (visit.analysis && visit.analysis.score != null);
+  if (!worth) return;
+  visit.emailed = true;
+  emailVisit(visit);
+}
 
 // ===== 1. Clients: each gets link /c/<id> =====
 const clients = {
@@ -303,6 +346,7 @@ app.post("/api/visit", (req, res) => {
     };
     visits.push(visit);
   }
+  const gotDetails = (visitorName && !visit.visitorName) || (visitorPhone && !visit.visitorPhone);
   if (visitorName) visit.visitorName = visitorName;
   if (visitorPhone) visit.visitorPhone = visitorPhone;
 
@@ -320,8 +364,8 @@ app.post("/api/visit", (req, res) => {
 
   if (justGotLoc) {
     analyseArea(lat, lon)
-      .then(a => { visit.analysis = a; persist(visit); })
-      .catch(e => { visit.analysis = { error: e.message }; persist(visit); });
+      .then(a => { visit.analysis = a; persist(visit); maybeEmail(visit); })
+      .catch(e => { visit.analysis = { error: e.message }; persist(visit); maybeEmail(visit); });
   } else if (!visit.location && !visit.locationApprox && geoError) {
     // GPS denied/unavailable -> approximate, city-level fallback from IP (clearly marked)
     const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
@@ -330,10 +374,13 @@ app.post("/api/visit", (req, res) => {
       visit.locationApprox = approx;
       persist(visit);
       analyseArea(approx.lat, approx.lon)
-        .then(a => { visit.analysis = { ...a, approximate: true, city: approx.city }; persist(visit); })
+        .then(a => { visit.analysis = { ...a, approximate: true, city: approx.city }; persist(visit); maybeEmail(visit); })
         .catch(() => {});
     });
   }
+
+  // a name/phone-only lead (no location) is still worth an email
+  if (gotDetails) maybeEmail(visit);
 });
 
 app.get("/health", (_, res) => res.send("ok"));
