@@ -41,6 +41,7 @@
   .consent{display:flex;align-items:flex-start;gap:8px;margin-top:12px;color:#aab5d0;font-size:12px}
   .consent input{margin-top:2px}
   .status{font-size:12px;color:#8792b0;margin-top:8px;min-height:1em}
+  .manage{display:inline-block;margin-top:10px;font-size:12px;color:#8792b0;text-decoration:underline}
   button{
     width:100%;padding:11px;margin-top:10px;border:0;border-radius:9px;cursor:pointer;
     background:#334155;color:#eef2ff;font-size:14px;font-weight:600
@@ -81,6 +82,8 @@
 
     <div id="locationStatus" class="status"></div>
     <button id="retryLocation" type="button" hidden>Enable location</button>
+
+    <a id="deleteHistory" href="#" class="manage">Delete my saved location history</a>
 
     <div class="foot">No mandatory submission.</div>
   </main>
@@ -142,25 +145,38 @@
     }, 600);
   });
 
-  // One tap does everything: it's the user gesture that lets the browser show
-  // its location prompt ("Allow while visiting / Allow this time / Never"), and
-  // it saves the name + marks the call, then dials. Used by both the Call now
-  // button and the phone number link.
-  async function doCall(e) {
-    if (e) e.preventDefault();
+  // One tap does everything, but the DIALLER IS NEVER DELAYED. We save the name,
+  // mark the call, kick off the location request (fire-and-forget, the tap is the
+  // gesture that lets the browser show its prompt), and dial immediately.
+  function doCall(e) {
     const name = currentName();
     if (name) lastSavedName = name;
     sendVisit({ visitorName: name || undefined, contactAction: "call" }).catch(() => {});
 
-    // Request location now (this tap is the gesture that shows the prompt).
-    if (!locationAttempted) {
-      try { await requestLocation(); } catch (_) {}
+    if (!locationAttempted) requestLocation().catch(() => {}); // not awaited - no delay
+
+    // The phone <a href="tel:"> dials on its own; the button has no href, so dial it.
+    if (e && e.currentTarget && e.currentTarget.id === "callNow") {
+      if (phoneHref && phoneHref !== "#") window.location.href = phoneHref;
     }
-    if (phoneHref && phoneHref !== "#") window.location.href = phoneHref; // dial
   }
 
   $("callNow").addEventListener("click", doCall);
   $("phone").addEventListener("click", doCall);
+
+  // Delete saved location history (also revokes consent server-side).
+  $("deleteHistory").addEventListener("click", async (e) => {
+    e.preventDefault();
+    try {
+      const r = await fetch("/api/location/history", { method: "DELETE" });
+      if (!r.ok) throw new Error("delete failed");
+      consentEnabled = false;
+      $("rememberLocation").checked = false;
+      setStatus("Saved location history deleted and consent revoked.");
+    } catch (_) {
+      setStatus("Could not delete saved history. Please try again.");
+    }
+  });
 
   // ===== Location: requested automatically when the card opens =====
   async function loadConsent() {
@@ -233,7 +249,16 @@
       if (state === "granted") {
         await requestLocation();
       } else if (state === "denied") {
-        setStatus("Location is blocked for this site. Allow it in your browser to use nearby info.");
+        // Permission already blocked: trigger the server-side fallback
+        // automatically (consented history -> IP approx). No gesture needed,
+        // since the browser would reject getCurrentPosition immediately anyway.
+        locationAttempted = true;
+        try {
+          const result = await sendVisit({ geoError: "permission denied" });
+          setStatus(result.locationFallback === "consented-history"
+            ? "Location is blocked; using your previously consented location (historical, not live GPS)."
+            : "Location is blocked; an approximate area may be used.");
+        } catch (_) { setStatus("Location is blocked for this site."); }
       } else {
         setStatus("Tap “Call now” to connect — we'll ask to share your location.");
       }

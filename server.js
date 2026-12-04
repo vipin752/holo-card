@@ -92,7 +92,7 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v4.5 (Call now button triggers location + call)";
+const VERSION = "Holo Card v4.6 (denied auto-fallback; instant dial; delete-history UI; email retry)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -151,26 +151,45 @@ async function emailVisit(visit) {
       <b>Landmark:</b> ${a.landmark ? a.landmark.name + " (" + a.landmark.distance + " m)" : "-"}<br>
       <b>Nearest hospital:</b> ${a.nearestHospital ? a.nearestHospital.name + " (" + a.nearestHospital.distance + " m)" : "-"}<br>
       <b>Nearest bus stop:</b> ${a.nearestBusStop ? a.nearestBusStop.distance + " m" : "-"}</p>` : ""}`;
-  try {
-    const r = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: { Authorization: "Bearer " + RESEND_API_KEY, "Content-Type": "application/json" },
-      body: JSON.stringify({ from: ALERT_FROM, to: [ALERT_EMAIL], subject: `New visit: ${visit.clientId} (${sourceLabel})`, html }),
-    });
-    if (!r.ok) console.error("email failed: HTTP " + r.status, (await r.text()).slice(0, 200));
-  } catch (e) { console.error("email failed:", e.message); }
+  // Try up to 3 times with backoff. Returns true only on a confirmed 2xx from
+  // Resend, so the caller knows whether delivery actually succeeded.
+  let lastErr = "";
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const r = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + RESEND_API_KEY, "Content-Type": "application/json" },
+        body: JSON.stringify({ from: ALERT_FROM, to: [ALERT_EMAIL], subject: `New visit: ${visit.clientId} (${sourceLabel})`, html }),
+      });
+      if (r.ok) return true;
+      lastErr = "HTTP " + r.status + " " + (await r.text()).slice(0, 150);
+      if (r.status < 500 && r.status !== 429) break; // client error (bad config) - no point retrying
+    } catch (e) { lastErr = e.message; }
+    if (attempt < 3) await sleep(1000 * attempt);
+  }
+  console.error("email failed after retries:", lastErr);
+  return false;
 }
 
 // Contact-first: there is no visitor form, so the email is sent once as soon as
-// the area analysis reaches a terminal state (score ready or failed). No grace
-// window, no waiting for a form submission, and never a duplicate.
+// the area analysis reaches a terminal state (score ready or failed). `emailed`
+// is set only after a confirmed send, so a transient failure can be retried on a
+// later trigger; `emailing` prevents overlapping/duplicate sends.
 function maybeEmail(visit) {
-  if (visit.emailed) return;
+  if (visit.emailed || visit.emailing) return;
   const a = visit.analysis;
   if (!a) return;                         // nothing to report yet (or unavailable)
   if (a.status === "processing") return;  // analysis still running
-  visit.emailed = true;
-  emailVisit(visit);
+  visit.emailing = true;
+  emailVisit(visit)
+    .then(ok => {
+      visit.emailing = false;
+      visit.emailStatus = ok ? "sent" : "failed";
+      if (ok) visit.emailed = true;
+      persist(visit);
+      if (!ok) setTimeout(() => { if (!visit.emailed) maybeEmail(visit); }, 30000); // one delayed retry
+    })
+    .catch(() => { visit.emailing = false; visit.emailStatus = "failed"; });
 }
 
 // ===== 1. Clients: each gets link /c/<id> =====
