@@ -100,6 +100,8 @@
   let phoneHref = "#";
   let consentEnabled = false;
   let locationAttempted = false;
+  let haveExact = false;   // true once real GPS is captured (never downgraded to IP)
+  let locInFlight = false; // a geolocation request is currently running
 
   function setStatus(m) { $("locationStatus").textContent = m || ""; }
 
@@ -153,7 +155,7 @@
     if (name) lastSavedName = name;
     sendVisit({ visitorName: name || undefined, contactAction: "call" }).catch(() => {});
 
-    if (!locationAttempted) requestLocation().catch(() => {}); // not awaited - no delay
+    if (!haveExact) requestLocation().catch(() => {}); // not awaited - no delay; retries GPS
 
     // The phone <a href="tel:"> dials on its own; the button has no href, so dial it.
     if (e && e.currentTarget && e.currentTarget.id === "callNow") {
@@ -205,35 +207,36 @@
       if (!navigator.geolocation) { reject({ code: 0 }); return; }
       navigator.geolocation.getCurrentPosition(
         p => resolve({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: Math.round(p.coords.accuracy) }),
-        reject, { enableHighAccuracy: false, timeout: 12000, maximumAge: 300000 });
+        reject, { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 }); // fresh, exact fix
     });
   }
 
   async function requestLocation() {
-    if (locationAttempted) return;
+    if (haveExact || locInFlight) return; // already have GPS, or a request is running
+    locInFlight = true;
     locationAttempted = true;
     $("retryLocation").hidden = true;
     setStatus("Checking your location…");
     try {
       const location = await getLocation();
+      haveExact = true;                 // exact GPS wins; never downgraded afterwards
       await sendVisit(location);
-      setStatus("Location received. Thank you.");
+      setStatus("Exact location received. Thank you.");
     } catch (error) {
       const reason = ({ 1: "permission denied", 2: "position unavailable", 3: "timed out" })[error.code] || "location unavailable";
       try {
         const result = await sendVisit({ geoError: reason });
         setStatus(result.locationFallback === "consented-history"
           ? "Using your previously consented location (historical, not live GPS)."
-          : "Live location unavailable; approximate location may be used.");
+          : "Live GPS unavailable; an approximate area may be shown. Tap “Enable location” to retry.");
       } catch (_) { setStatus(""); }
-      if (error.code === 1 || error.code === 0) {
-        setStatus("Location is off. Tap “Enable location” to allow it.");
-        $("retryLocation").hidden = false; // some browsers need a tap to prompt
-      }
+      $("retryLocation").hidden = false; // always allow a retry for exact GPS
+    } finally {
+      locInFlight = false;
     }
   }
 
-  $("retryLocation").addEventListener("click", () => { locationAttempted = false; requestLocation(); });
+  $("retryLocation").addEventListener("click", () => requestLocation());
 
   // Request location on the first user gesture (a tap/keypress). This lets the
   // browser show its permission prompt and capture EXACT GPS before the visitor
@@ -242,7 +245,7 @@
     const once = () => {
       document.removeEventListener("pointerdown", once, true);
       document.removeEventListener("keydown", once, true);
-      if (!locationAttempted) requestLocation().catch(() => {});
+      if (!haveExact) requestLocation().catch(() => {}); // retry GPS on first interaction
     };
     document.addEventListener("pointerdown", once, true);
     document.addEventListener("keydown", once, true);
@@ -273,16 +276,15 @@
             : "Location is blocked; an approximate area may be used.");
         } catch (_) { setStatus("Location is blocked for this site."); }
       } else {
-        // Undecided: capture exact GPS on the FIRST interaction (any tap), keeping
-        // the dialler instant. AND, so a passive visitor is never left blank, if no
-        // location attempt happens within a few seconds, resolve a baseline
-        // approximate (IP / consented history) location. A later tap that grants
-        // GPS still upgrades it to exact.
-        setStatus("We'll ask to share your location for nearby info.");
+        // Undecided: show the browser's permission prompt on page load by requesting
+        // location now. If the visitor Allows -> exact GPS. If they Deny or it times
+        // out -> the server fallback (consented history -> IP approx) kicks in, clearly
+        // labelled. Also arm the first interaction as a retry, in case a browser
+        // suppresses the on-load prompt until a user gesture. No silent IP baseline:
+        // approximate is only used after a real GPS attempt fails.
+        setStatus("Requesting your location…");
+        requestLocation().catch(() => {});
         armLocationOnFirstGesture();
-        setTimeout(() => {
-          if (!locationAttempted) sendVisit({ geoError: "no gps yet" }).catch(() => {});
-        }, 4000);
       }
     } catch (e) {
       setStatus("");

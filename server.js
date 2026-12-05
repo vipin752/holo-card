@@ -92,7 +92,7 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v5.0 (POI quality + source metadata + 14-day history + baseline location on open)";
+const VERSION = "Holo Card v5.1 (prompt on load + high-accuracy GPS; removed IP baseline that masked exact location)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
