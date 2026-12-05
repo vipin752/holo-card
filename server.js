@@ -92,7 +92,7 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
-const VERSION = "Holo Card v4.9 (flag IP-approx as low-confidence)";
+const VERSION = "Holo Card v5.0 (POI quality + source metadata + 14-day history + baseline location on open)";
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || "change-me";
 const RADIUS = Number(process.env.RADIUS_METERS || 1500);
@@ -141,17 +141,21 @@ async function emailVisit(visit) {
         ? `~${visit.locationApprox.city || "area"} (approximate, from IP)`
         : "Unavailable";
   const escName = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  // Show an exact distance only for live GPS; otherwise locality context only.
+  const poi = (p, exact) => p ? `${escName(p.name || "(unnamed)")}${exact && p.distance != null ? " (" + p.distance + " m)" : " (in area)"}` : "-";
   const html = `<h3>New card visit - ${visit.clientId}</h3>
     <p><b>Time:</b> ${visit.time}</p>
     ${visit.visitorName ? `<p><b>Visitor name:</b> ${escName(visit.visitorName)}</p>` : ""}
     ${visit.contactAction ? `<p><b>Enquiry:</b> ${escName(visit.contactAction)}${visit.contactedAt ? " at " + visit.contactedAt : ""}</p>` : ""}
     <p><b>Location source:</b> ${sourceLabel}</p>
     <p><b>Location:</b> ${locLine}</p>
-    ${a && a.approximate ? `<p style="color:#b45309"><b>⚠ Approximate (IP) — city-level, may be 10–50 km from the visitor; not reliable for targeting.</b></p>` : ""}
-    ${a ? `<p><b>Score:</b> ${a.score}/100 (${a.verdict})${a.approximate ? " (approx)" : ""}<br>
-      <b>Landmark:</b> ${a.landmark ? a.landmark.name + " (" + a.landmark.distance + " m)" : "-"}<br>
-      <b>Nearest hospital:</b> ${a.nearestHospital ? a.nearestHospital.name + " (" + a.nearestHospital.distance + " m)" : "-"}<br>
-      <b>Nearest bus stop:</b> ${a.nearestBusStop ? a.nearestBusStop.distance + " m" : "-"}</p>` : ""}`;
+    ${a && a.approximate ? `<p style="color:#b45309"><b>⚠ Approximate (IP) — city-level, may be 10–50 km from the visitor; locality context only, not exact distance.</b></p>` : ""}
+    ${a && a.historical ? `<p style="color:#b45309"><b>⚠ Historical location (not live GPS) — observed earlier; treat as approximate.</b></p>` : ""}
+    ${a ? `<p><b>Score:</b> ${a.score}/100 (${a.verdict})${a.isApproximate ? " (approx)" : ""}<br>
+      <b>Nearby business:</b> ${poi(a.primaryBusiness, a.canUseForDistance)}<br>
+      <b>Healthcare:</b> ${poi(a.nearestHealthcare, a.canUseForDistance)}<br>
+      <b>Transport:</b> ${poi(a.nearestTransport, a.canUseForDistance)}<br>
+      <b>Civic landmark:</b> ${poi(a.nearestCivic, a.canUseForDistance)}</p>` : ""}`;
   // Try up to 3 times with backoff. Returns true only on a confirmed 2xx from
   // Resend, so the caller knows whether delivery actually succeeded.
   let lastErr = "";
@@ -214,9 +218,21 @@ const clients = {
   },
 };
 
-// ===== 2. Scoring weights (higher = more important) =====
-const WEIGHTS = { hospital: 5, busStop: 3, landmark: 2 };
-const MAX_PER_TYPE = 5; // nearest 5 of each type are counted
+// ===== 2. Scoring weights by POI category (higher = more important) =====
+// Commercial activity + transport make a stronger business area; civic places
+// (schools, parks) are context, not the headline.
+const WEIGHTS = { commercial_business: 3, transport: 3, healthcare: 2, landmark_civic: 1 };
+const MAX_PER_TYPE = 5; // nearest 5 of each category are counted
+
+// Search radius grows as location confidence drops (exact GPS vs coarse IP).
+function getSearchRadiusMeters(source) {
+  switch (source) {
+    case "gps": return RADIUS;                 // exact: tight (default 1500 m)
+    case "consented-history": return Math.max(RADIUS, 3500);
+    case "ip-approx": return 4500;             // coarse: wide locality
+    default: return RADIUS;
+  }
+}
 
 // ===== 3. Storage: Postgres if DATABASE_URL is set, else local JSON file =====
 // Set DATABASE_URL in Render to keep visits across restarts/redeploys.
@@ -322,7 +338,7 @@ async function ipLocate(ip) {
 const CONSENT_VERSION = "location-history-v1";
 // Only reuse a consented location up to this age (default 7 days). Older history
 // is treated as stale and the IP fallback is used instead.
-const HISTORY_MAX_AGE_MS = Number(process.env.HISTORY_MAX_AGE_DAYS || 7) * 24 * 60 * 60 * 1000;
+const HISTORY_MAX_AGE_MS = Number(process.env.HISTORY_MAX_AGE_DAYS || 14) * 24 * 60 * 60 * 1000;
 
 async function getLocationConsent(visitorHash) {
   if (pg) {
@@ -425,13 +441,18 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function fetchPlaces(lat, lon, radius) {
   const a = `(around:${radius},${lat},${lon})`;
   const q = `[out:json][timeout:15];(
-    nwr["amenity"~"^(hospital|clinic)$"]${a};
+    nwr["amenity"~"^(hospital|clinic|doctors|pharmacy)$"]${a};
+    nwr["healthcare"]${a};
     nwr["highway"="bus_stop"]${a};
     nwr["public_transport"="platform"]${a};
     nwr["railway"="station"]${a};
+    nwr["shop"]["name"]${a};
+    nwr["office"]["name"]${a};
+    nwr["amenity"~"^(restaurant|cafe|fast_food|bank|marketplace|fuel|pub|bar|cinema)$"]["name"]${a};
     nwr["tourism"]["name"]${a};
     nwr["historic"]["name"]${a};
-    nwr["amenity"~"^(place_of_worship|marketplace|school|college|university|bank)$"]["name"]${a};
+    nwr["leisure"="park"]["name"]${a};
+    nwr["amenity"~"^(place_of_worship|school|college|university)$"]["name"]${a};
   );out tags center;`;
 
   let lastErr;
@@ -459,10 +480,20 @@ async function fetchPlaces(lat, lon, radius) {
   throw new Error("Map service busy: " + (lastErr && lastErr.message));
 }
 
+// Four clean buckets. A school or diagnostic centre is never treated as the
+// business/commercial headline.
 function classify(t) {
-  if (t.amenity === "hospital" || t.amenity === "clinic") return "hospital";
-  if (t.highway === "bus_stop" || t.public_transport === "platform") return "busStop";
-  return "landmark";
+  const a = t.amenity;
+  if (a === "hospital" || a === "clinic" || a === "doctors" || a === "pharmacy" ||
+      t.healthcare || /laborator|diagnost/i.test(t.healthcare || "")) return "healthcare";
+  if (t.highway === "bus_stop" || t.public_transport || t.railway === "station" ||
+      a === "bus_station") return "transport";
+  if (a === "school" || a === "college" || a === "university" || a === "kindergarten" ||
+      a === "place_of_worship" || t.leisure === "park" || t.tourism || t.historic) return "landmark_civic";
+  if (t.shop || t.office || a === "bank" || a === "atm" || a === "restaurant" ||
+      a === "cafe" || a === "fast_food" || a === "marketplace" || a === "fuel" ||
+      a === "pub" || a === "bar" || a === "cinema") return "commercial_business";
+  return "landmark_civic"; // unknown named place: context, not a business
 }
 
 // Normalize Overpass elements into {type, name, distance}
@@ -484,17 +515,20 @@ function overpassToPlaces(lat, lon, elements) {
 const GEOAPIFY_API_KEY = process.env.GEOAPIFY_API_KEY;
 
 function geoapifyType(cats = []) {
-  if (cats.some(c => c.startsWith("healthcare.hospital") || c.startsWith("healthcare.clinic"))) return "hospital";
-  if (cats.some(c => c.startsWith("public_transport.bus"))) return "busStop";
-  return "landmark";
+  const has = p => cats.some(c => c.startsWith(p));
+  if (has("healthcare")) return "healthcare";
+  if (has("public_transport") || has("railway")) return "transport";
+  if (has("education") || has("leisure.park") || has("tourism") || has("religion") || has("heritage")) return "landmark_civic";
+  if (has("commercial") || has("catering") || has("service.financial") || has("office")) return "commercial_business";
+  return "landmark_civic";
 }
 
 async function fetchPlacesGeoapify(lat, lon, radius) {
   const cats = [
     "healthcare.hospital", "healthcare.clinic_or_praxis",
     "public_transport.bus", "public_transport.train",
-    "tourism.sights", "religion.place_of_worship",
-    "commercial.marketplace", "education", "service.financial",
+    "tourism.sights", "religion.place_of_worship", "education", "leisure.park",
+    "commercial", "catering.restaurant", "catering.cafe", "service.financial",
   ].join(",");
   const url = `https://api.geoapify.com/v2/places?categories=${cats}`
     + `&filter=circle:${lon},${lat},${radius}&bias=proximity:${lon},${lat}`
@@ -538,31 +572,42 @@ const areaCache = new Map();
 const areaInflight = new Map();
 const CACHE_TTL = 15 * 60 * 1000;
 
-async function analyseArea(lat, lon, radius = RADIUS) {
-  const key = `${lat.toFixed(3)},${lon.toFixed(3)},${radius}`;
+// opts.source is the LOCATION source (gps | consented-history | ip-approx).
+// Exact distances are only meaningful for gps; for history/IP we keep the
+// locality context but never present an exact "X m" visitor distance.
+async function analyseArea(lat, lon, opts = {}) {
+  const source = (typeof opts === "string" ? opts : opts.source) || "gps";
+  const radius = getSearchRadiusMeters(source);
+  const canUseForDistance = source === "gps";
+  const isApproximate = source !== "gps";
+  const key = `${lat.toFixed(3)},${lon.toFixed(3)},${radius},${source}`;
   const hit = areaCache.get(key);
   if (hit && Date.now() - hit.t < CACHE_TTL) return hit.v;
   if (areaInflight.has(key)) return areaInflight.get(key); // reuse an in-flight request
 
   const task = (async () => {
-    const { places, source } = await getAreaPlaces(lat, lon, radius);
+    const { places, source: provider } = await getAreaPlaces(lat, lon, radius);
     places.sort((x, y) => x.distance - y.distance); // near -> far
 
-    const used = { hospital: 0, busStop: 0, landmark: 0 };
+    const used = { commercial_business: 0, transport: 0, healthcare: 0, landmark_civic: 0 };
     let raw = 0;
     for (const p of places) {
-      if (used[p.type] >= MAX_PER_TYPE) continue;
+      if (used[p.type] == null || used[p.type] >= MAX_PER_TYPE) continue;
       used[p.type]++;
-      raw += WEIGHTS[p.type] * Math.max(0, 1 - p.distance / radius) * 2;
+      raw += (WEIGHTS[p.type] || 0) * Math.max(0, 1 - p.distance / radius) * 2;
     }
     const score = Math.min(100, Math.round(raw));
     const verdict = score >= 60 ? "Strong opportunity" : score >= 30 ? "Moderate" : "Low";
     const named = places.filter(p => p.name);
+    const nearestOf = cat => named.find(p => p.type === cat) || places.find(p => p.type === cat) || null;
+
     const result = {
-      score, verdict, radiusMeters: radius, source, placeCount: places.length,
-      landmark: named[0] || null,
-      nearestHospital: named.find(p => p.type === "hospital") || places.find(p => p.type === "hospital") || null,
-      nearestBusStop: places.find(p => p.type === "busStop") || null,
+      score, verdict, radiusMeters: radius, provider, placeCount: places.length,
+      source, isApproximate, canUseForDistance,
+      primaryBusiness: nearestOf("commercial_business"),
+      nearestHealthcare: nearestOf("healthcare"),
+      nearestTransport: nearestOf("transport"),
+      nearestCivic: nearestOf("landmark_civic"),
       counts: used,
       top5: named.slice(0, 5),
     };
@@ -786,7 +831,7 @@ app.post("/api/visit", async (req, res) => {
     saveConsentedLocation(req.visitorHash, clientId, { lat, lon, accuracy })
       .catch(e => console.error("Location history save failed:", e.message));
 
-    analyseArea(lat, lon)
+    analyseArea(lat, lon, { source: "gps" })
       .then(result => { visit.analysis = result; persist(visit); maybeEmail(visit); })
       .catch(error => {
         visit.analysis = { status: "failed", error: error.message, failedAt: new Date().toISOString() };
@@ -828,10 +873,10 @@ app.post("/api/visit", async (req, res) => {
     persist(visit);
     res.json({ ok: true, locationFallback: "consented-history", locationSource: "consented-history" });
 
-    analyseArea(historyFallback.lat, historyFallback.lon)
+    analyseArea(historyFallback.lat, historyFallback.lon, { source: "consented-history" })
       .then(result => {
         visit.analysis = {
-          ...result, historical: true, source: "consented-history",
+          ...result, historical: true,
           historicalObservedAt: observedAt, historyAgeHours: Math.round(ageHours * 10) / 10,
         };
         persist(visit); maybeEmail(visit);
@@ -864,9 +909,9 @@ app.post("/api/visit", async (req, res) => {
       }
       visit.locationApprox = approx;
       visit.locationSource = "ip-approx";
-      return analyseArea(approx.lat, approx.lon)
+      return analyseArea(approx.lat, approx.lon, { source: "ip-approx" })
         .then(result => {
-          visit.analysis = { ...result, approximate: true, city: approx.city, source: "ip-approx" };
+          visit.analysis = { ...result, approximate: true, city: approx.city };
           persist(visit); maybeEmail(visit);
         })
         .catch(error => {
@@ -932,7 +977,8 @@ app.get("/admin/mapcheck", async (req, res) => {
 
 // ===== 8. Admin dashboard: /admin?key=ADMIN_KEY =====
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-const fmt = p => p ? `${esc(p.name || "(no name)")} <small>(${p.distance} m)</small>` : "-";
+// Exact distance only for live GPS; otherwise locality context only (no fake metres).
+const fmt = (p, exact) => p ? `${esc(p.name || "(no name)")}${exact && p.distance != null ? ` <small>(${p.distance} m)</small>` : ` <small>(in area)</small>`}` : "-";
 
 app.get("/admin", (req, res) => {
   if (req.query.key !== ADMIN_KEY) return res.status(401).send("Unauthorized");
@@ -966,9 +1012,12 @@ app.get("/admin", (req, res) => {
       // IP-approx is city-level only (can be 10-50 km off), so flag it as
       // low-confidence and don't present the score as reliable targeting.
       const lowConf = a.approximate
-        ? `<br><small style="color:#b45309">⚠ approx IP — city-level, may be far from the visitor; not reliable</small>` : "";
-      score = `<b>${a.score}/100</b>${a.approximate ? " <small>(approx)</small>" : ""}<br>${esc(a.verdict)}${a.source ? `<br><small>src: ${esc(a.source)} (${a.placeCount || 0} places)</small>` : ""}${lowConf}`;
-      lm = fmt(a.landmark); hosp = fmt(a.nearestHospital); bus = fmt(a.nearestBusStop);
+        ? `<br><small style="color:#b45309">⚠ approx IP — locality only, may be far; no exact distance</small>`
+        : a.historical ? `<br><small style="color:#b45309">historical (not live GPS)</small>` : "";
+      score = `<b>${a.score}/100</b>${a.isApproximate ? " <small>(approx)</small>" : ""}<br>${esc(a.verdict)}${a.provider ? `<br><small>src: ${esc(a.provider)} (${a.placeCount || 0} places)</small>` : ""}${lowConf}`;
+      lm = fmt(a.primaryBusiness, a.canUseForDistance);
+      hosp = fmt(a.nearestHealthcare, a.canUseForDistance);
+      bus = fmt(a.nearestTransport, a.canUseForDistance);
     }
     // Visitor: voluntarily entered name, else "Anonymous visitor". Legacy phone kept readable.
     const contactTag = v.contactAction
@@ -987,8 +1036,8 @@ app.get("/admin", (req, res) => {
   #clr{background:#b91c1c;color:#fff;border:0;border-radius:6px;padding:8px 12px;cursor:pointer;font-weight:600}</style>
   <h2 style="display:flex;justify-content:space-between;align-items:center">Card visits (${visits.length})
     <button id="clr" onclick="clearAll()">Clear all data</button></h2>
-  <table><tr><th>Time (UTC)</th><th>Client</th><th>Visitor</th><th>Location</th><th>Basis</th><th>Landmark</th>
-  <th>Nearest hospital</th><th>Nearest bus stop</th><th>Score</th></tr>${rows}</table>
+  <table><tr><th>Time (UTC)</th><th>Client</th><th>Visitor</th><th>Location</th><th>Basis</th><th>Nearby business</th>
+  <th>Healthcare</th><th>Transport</th><th>Score</th></tr>${rows}</table>
   <script>
     async function clearAll(){
       if(!confirm("Delete ALL visits, location history and consents? This cannot be undone.")) return;

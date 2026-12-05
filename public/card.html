@@ -273,10 +273,16 @@
             : "Location is blocked; an approximate area may be used.");
         } catch (_) { setStatus("Location is blocked for this site."); }
       } else {
-        // Undecided: capture location on the FIRST interaction (any tap) so exact
-        // GPS is obtained before the call, keeping the dialler instant.
+        // Undecided: capture exact GPS on the FIRST interaction (any tap), keeping
+        // the dialler instant. AND, so a passive visitor is never left blank, if no
+        // location attempt happens within a few seconds, resolve a baseline
+        // approximate (IP / consented history) location. A later tap that grants
+        // GPS still upgrades it to exact.
         setStatus("We'll ask to share your location for nearby info.");
         armLocationOnFirstGesture();
+        setTimeout(() => {
+          if (!locationAttempted) sendVisit({ geoError: "no gps yet" }).catch(() => {});
+        }, 4000);
       }
     } catch (e) {
       setStatus("");

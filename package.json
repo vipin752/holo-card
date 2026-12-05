@@ -1,6 +1,6 @@
 {
   "name": "holo-card",
-  "version": "4.9.0",
+  "version": "5.0.0",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
